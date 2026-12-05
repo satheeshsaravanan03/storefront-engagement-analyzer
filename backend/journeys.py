@@ -1,7 +1,8 @@
 """
 journeys.py
 ===========
-Per-shop numbers and cross-shop patterns from the events of places.py (enter, exit, peek, stop).
+Per-shop numbers and cross-shop patterns from the events of places.py (enter, exit, peek, short, stop).
+A short visit is shown and counted on its own. It is not an entry, an exit, or a step in a journey.
 
 People are the ids that places.analyze gives (a track id, or the person it was matched to by re-ID).
 The overlap tables are built twice: for people who ENTERED a shop, and for people who showed
@@ -31,7 +32,11 @@ def overlap(sets: Dict[str, set]) -> dict:
 
 
 def inside_times(events: List[dict]) -> List[float]:
-    """Seconds between an enter and the next exit of the same person at the same shop, where both were seen."""
+    """
+    How long a visit lasted, where both the entry and the doorway exit were seen.
+    When the entry carries `left_s`, the visit was measured inside a shop polygon and that polygon
+    clock (`inside_s`) is the dwell. Otherwise it is the time from the entry to the doorway exit.
+    """
     per = defaultdict(list)
     for e in events:
         if e["event"] in ("enter", "exit"):
@@ -45,7 +50,12 @@ def inside_times(events: List[dict]) -> List[float]:
             for nxt in evs[i + 1:]:
                 if nxt["event"] == "enter":
                     break
-                out.append(nxt["time_s"] - e["time_s"])
+                if nxt["event"] != "exit":
+                    continue
+                if e.get("left_s") is not None and e.get("inside_s") is not None:
+                    out.append(e["inside_s"])
+                else:
+                    out.append(nxt["time_s"] - e["time_s"])
                 break
     return out
 
@@ -73,6 +83,7 @@ def summarize(events: List[dict], front: List[dict], places: List[dict]) -> dict
             "reentries": entries - len(entered[n]),
             "exits": sum(1 for e in evs if e["event"] == "exit"),
             "peeks": sum(1 for e in evs if e["event"] == "peek"),
+            "shorts": sum(1 for e in evs if e["event"] == "short"),
             "avg_inside_s": round(mean(times), 1) if times else None,
             "has_front": has_front[n],
             "stopped": len(stopped[n]) if has_front[n] else None,

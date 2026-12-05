@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { AlertTriangle, Download, Film, Loader2, Play } from 'lucide-react';
-import type { AnalysisResult } from '@/lib/api';
+import { getDownloadUrl, type AnalysisResult } from '@/lib/api';
 import { PlaceOverlay } from '@/components/PlaceOverlay';
 
 /* The annotated MP4 is served from the backend. A load error shows a way to open the file directly. */
@@ -59,7 +59,7 @@ export function AnnotatedVideo({ result }: { result: AnalysisResult }) {
       className="glow-border bg-cv-card rounded-2xl overflow-hidden">
       <div className="px-5 py-3 border-b border-cv-border flex items-center gap-2">
         <Film size={15} className="text-cv-accent" />
-        <span className="font-semibold text-cv-text text-sm">Annotated Output Video</span>
+        <span className="font-semibold text-cv-text text-sm">{places ? 'Tracking video' : 'Annotated Output Video'}</span>
         <span className="text-cv-sub text-xs font-mono ml-auto">
           {places ? 'Shops · Door lines · Tracked people · Events' : 'Boxes · Track IDs · Live attention time'}
         </span>
@@ -81,5 +81,64 @@ export function AnnotatedVideo({ result }: { result: AnalysisResult }) {
         </a>
       </div>
     </motion.div>
+  );
+}
+
+/* The uploaded file, with no shop marks or tracking drawn on it. */
+function OriginalVideo({ jobId, filename }: { jobId: string; filename?: string }) {
+  const [failed, setFailed] = useState(false);
+  const src = getDownloadUrl(jobId, 'original');
+  return (
+    <div className="glow-border bg-cv-card rounded-2xl overflow-hidden">
+      <div className="px-5 py-3 border-b border-cv-border flex items-center gap-2">
+        <Film size={15} className="text-cv-accent shrink-0" />
+        <span className="font-semibold text-cv-text text-sm shrink-0">Original video</span>
+        {filename && <span title={filename} className="ml-auto min-w-0 text-cv-sub text-xs font-mono truncate">{filename}</span>}
+      </div>
+      {failed ? (
+        <p className="px-5 py-6 text-cv-sub text-xs">
+          This file format can&rsquo;t be played in the browser. Use Download Original Video below.
+        </p>
+      ) : (
+        <video src={src} controls preload="metadata" playsInline onError={() => setFailed(true)}
+          className="w-full bg-black" style={{ maxHeight: 420 }} />
+      )}
+    </div>
+  );
+}
+
+/* Finished mall results. The tracking video is shown first. The original replaces it on request. */
+export function MallResultVideos({ result, jobId, filename }: {
+  result: AnalysisResult;
+  jobId: string;
+  filename?: string;
+}) {
+  const [original, setOriginal] = useState(false);
+  const trackingSrc = result.annotated_video_url;
+  const showOriginal = original || !trackingSrc;
+  return (
+    <div className="space-y-3">
+      {showOriginal
+        ? <OriginalVideo jobId={jobId} filename={filename} />
+        : <AnnotatedVideo result={result} />}
+      <div className="flex items-center gap-3 flex-wrap">
+        {trackingSrc && (
+          <button type="button" onClick={() => setOriginal(v => !v)} aria-pressed={showOriginal}
+            className="bg-cv-accent hover:bg-cv-accentL text-white px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors">
+            {showOriginal ? 'View Tracking Video' : 'View Original Video'}
+          </button>
+        )}
+        <a href={getDownloadUrl(jobId, 'original')}
+          className="glow-border bg-cv-card hover:border-cv-accent/40 text-cv-text px-4 py-2.5 rounded-xl text-sm font-medium inline-flex items-center gap-2 transition-colors">
+          <Download size={14} /> Download Original Video
+        </a>
+        {showOriginal && trackingSrc && (
+          <a href={trackingSrc} target="_blank" rel="noopener noreferrer"
+            className="flex items-center gap-1.5 text-cv-accent hover:text-cv-accentL text-xs font-mono transition-colors">
+            <Download size={12} /> Open / Download MP4
+          </a>
+        )}
+      </div>
+    </div>
   );
 }

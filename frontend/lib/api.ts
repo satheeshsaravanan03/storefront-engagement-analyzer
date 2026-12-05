@@ -31,9 +31,10 @@ export interface Place {
   door: [Point, Point];   // two points on the floor at the doorway
   inside: Point;          // a point on the inside of the door line: it tells which way is in
   front: Point[];         // floor area in front of the shop; empty when not marked
+  interior?: Point[];     // shop floor outline; empty or absent when not marked
 }
 
-export type PlaceEventKind = 'enter' | 'exit' | 'peek' | 'stop';
+export type PlaceEventKind = 'enter' | 'exit' | 'peek' | 'short' | 'stop';
 
 export interface PlaceEvent {
   person_id: number;
@@ -42,10 +43,12 @@ export interface PlaceEvent {
   place: string;
   time_s: number;
   frame: number;
-  duration_s: number | null;   // for 'stop': how long they stood still
+  duration_s: number | null;   // stop: how long they stood still; short: seconds inside the polygon
   confidence: number;          // 0 to 1; lower when the feet were estimated or the video ended first
   feet_estimated: boolean;
-  reason: string;              // enter: stay | vanish | end_of_video; peek: back out
+  reason: string;              // enter: stay | vanish | end_of_video; peek: back out; short: left polygon
+  left_s?: number | null;      // last sample inside the shop polygon; absent when no polygon was drawn
+  inside_s?: number | null;    // polygon clock for that entry, used as the dwell when left_s is set
 }
 
 export interface PlaceRow {
@@ -55,7 +58,8 @@ export interface PlaceRow {
   reentries: number;
   exits: number;
   peeks: number;               // stepped in and straight back out (not counted as entered)
-  avg_inside_s: number | null; // only where both the enter and the exit were seen
+  shorts?: number;             // left the polygon before a confirmed stay (not counted as entered)
+  avg_inside_s: number | null; // polygon clock when the entry has left_s, otherwise entry to doorway exit
   has_front: boolean;
   stopped: number | null;      // null when no front area was marked
   passed: number | null;
@@ -145,6 +149,7 @@ export interface AnalysisResult {
   viewers_url?: string;       // CSV download URL
   engaged_json_url?: string;  // engaged.json (engaged + strong viewers with snapshot paths)
   places_result?: PlacesResult;
+  live_places?: PlacesResult; // confirmed shop events so far; replaced as a whole on each update
   events_url?: string;        // place_events.csv
   can_adjust?: boolean;       // places mode: false for a job saved before the marks could be adjusted
   annotated_video_url?: string;
@@ -159,6 +164,7 @@ export interface AnalysisResult {
     strong?: number;
     people_now?: number;     // places mode: people in view
     tracks?: number;         // places mode: tracker IDs seen so far (before returning people are matched)
+    duration_sec?: number | null;
   };
   error?: string;
 }
@@ -244,32 +250,55 @@ export function streamJobUpdates(
   onError: (err: string) => void
 ): () => void {
   const url = `${BACKEND}/api/stream/${jobId}`;
-  const es = new EventSource(url);
+  let es: EventSource | null = null;
+  let closed = false;
+  let attempts = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-  es.onmessage = (event) => {
-    try {
-      const data: AnalysisResult = JSON.parse(event.data);
-      if (data.status === 'done') {
-        onDone(data);
-        es.close();
-      } else if (data.status === 'error') {
-        onError(data.error || 'Processing failed');
-        es.close();
-      } else {
-        onUpdate(data);
+  const connect = () => {
+    if (closed) return;
+    es = new EventSource(url);
+    es.onmessage = (event) => {
+      attempts = 0;
+      try {
+        const data: AnalysisResult = JSON.parse(event.data);
+        if (data.status === 'done') {
+          onDone(data);
+          closed = true;
+          es?.close();
+        } else if (data.status === 'error') {
+          onError(data.error || 'Processing failed');
+          closed = true;
+          es?.close();
+        } else {
+          onUpdate(data);
+        }
+      } catch {
+        // Ignore parse errors
       }
-    } catch {
-      // Ignore parse errors
-    }
+    };
+    es.onerror = () => {
+      if (closed) return;
+      // While the browser is reconnecting, keep the last snapshot. A new message replaces it,
+      // so the same confirmed entry is not added a second time.
+      if (es && es.readyState === EventSource.CLOSED) {
+        attempts += 1;
+        if (attempts > 8) {
+          onError('Connection to processing server lost');
+          closed = true;
+          return;
+        }
+        retryTimer = setTimeout(connect, Math.min(1000 * attempts, 5000));
+      }
+    };
   };
+  connect();
 
-  es.onerror = () => {
-    onError('Connection to processing server lost');
-    es.close();
+  return () => {
+    closed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    es?.close();
   };
-
-  // Return cleanup function
-  return () => es.close();
 }
 
 /* ── Job records (jobs page) ──────────────────────────────── */
@@ -277,7 +306,8 @@ export interface JobSummary {
   job_id: string;
   filename: string;
   mode?: AnalysisMode;
-  entered?: number | null;   // places mode: people who went into a shop
+  entered?: number | null;   // places mode: people who went into at least one shop
+  visitor_count?: number | null; // places mode: unique visitor identities, not shop entries
   created_at: number;        // unix seconds
   status: AnalysisResult['status'];
   progress: number;

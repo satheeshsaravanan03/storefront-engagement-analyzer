@@ -640,9 +640,10 @@ STOP_SEC = (3.0, 0.5, 120.0)   # the same for standing still in front this long 
 MALL_VIDEO_WIDTH = 1280   # the annotated video is scaled down to this width
 BADGE_SEC = 2.0           # how long an event badge stays on the annotated video
 
-EVENT_COLORS = {"enter": (0, 200, 0), "exit": (0, 140, 255), "peek": (170, 170, 170), "stop": (0, 215, 255)}
+EVENT_COLORS = {"enter": (0, 200, 0), "exit": (0, 140, 255), "peek": (170, 170, 170),
+                "short": (140, 140, 150), "stop": (0, 215, 255)}
 EVENT_FIELDS = ["person_id", "track_id", "event", "place", "time_s", "frame", "duration_s",
-                "confidence", "feet_estimated", "reason"]
+                "confidence", "feet_estimated", "reason", "left_s", "inside_s"]
 
 
 def read_setting(config: dict, key: str, default: float, lo: float, hi: float) -> float:
@@ -782,6 +783,37 @@ def load_tracks(job_dir: str) -> dict:
     return raw
 
 
+def running_places(shops: list, raw_tracks: dict, signatures: dict, width: int, height: int, fps: float,
+                   stride: int, now_fid: float, stay_sec: float, stop_sec: float, memory_sec: float,
+                   use_reid: bool) -> dict:
+    """
+    Shop events for the frames read so far, from the same analyze and summarize the finished job uses.
+    Entries that exist only because the video was treated as finished are left out until it really is.
+    """
+    data = {"width": width, "height": height, "fps": fps, "stride": stride, "last_fid": now_fid,
+            "tracks": {tid: list(obs) for tid, obs in raw_tracks.items()},
+            "signatures": {tid: [list(row) for row in rows] for tid, rows in signatures.items()}}
+    who = None
+    if use_reid and data["signatures"]:
+        try:
+            who = identity_mod.resolve(data, places_mod.to_pixels(shops, width, height), memory_sec)
+        except Exception:
+            who = None   # the frames are still counted; visitor names catch up on the next snapshot
+    if who:
+        tracks, person_of, origin, visitors = who["pieces"], who["person_of"], who["origin"], who["visitors"]
+    else:
+        tracks = data["tracks"]
+        person_of, origin, visitors = {t: t for t in tracks}, {}, []
+    res = places_mod.analyze(tracks, person_of, shops, width, height, fps, now_fid, stay_sec, stop_sec)
+    for e in res["events"]:
+        if e["track_id"] is not None:
+            e["track_id"] = origin.get(e["track_id"], e["track_id"])
+    events = places_mod.events_while_running(res["events"], raw_tracks, fps, now_fid)
+    metrics = journeys_mod.summarize(events, res["front"], shops)
+    return {"places": shops, "events": events, "metrics": metrics, "front": res["front"],
+            "height_model": res["height_model"], "visitors": visitors}
+
+
 def analyze_places_job(job_id: str, video_path: str, job_dir: str, shops: list, data: dict, stay_sec: float,
                        stop_sec: float, memory_sec: float, settings: dict, stats: dict, jobs: JobStore):
     """
@@ -829,7 +861,13 @@ def analyze_places_job(job_id: str, video_path: str, job_dir: str, shops: list, 
             "links": who["links"] if who else [],
         }, indent=2), encoding="utf-8")
 
-        jobs.update(job_id, {"phase": "rendering video"})
+        jobs.update(job_id, {
+        "phase": "rendering video",
+        "live_places": {
+            "places": shops, "events": res["events"], "metrics": metrics, "front": res["front"],
+            "height_model": res["height_model"], "visitors": visitors,
+        },
+    })
         seen: Dict[int, list] = {}   # only people: a mannequin the detector found is not drawn
         for tid in res["feet"]:
             for fid, x1, y1, x2, y2 in tracks[tid]:
@@ -863,6 +901,7 @@ def analyze_places_job(job_id: str, video_path: str, job_dir: str, shops: list, 
             "memory_sec":     memory_sec,
             "estimated_feet": res["estimated_share"],
         },
+        "live_places": None,
         "places_result": {
             "places":       shops,
             "events":       res["events"],
@@ -973,23 +1012,38 @@ def process_places_job(
             fps_buf.append(1.0 / max(time.time() - t0, 1e-6))
 
             if k % preview_every == 0:
-                jobs.update(job_id, {
+                update = {
                     "progress":         min(89, int(fid / TOTAL * 90)) if TOTAL > 0 else 0,   # the frame count can be wrong
                     "processed_frames": fid,
                     "fps":              round(float(np.mean(fps_buf)), 1),
                     "preview_frame":    preview_jpeg(frame, boxes),
                     "frame_data": {
-                        "time_sec":   round(fid / FPS, 1),
-                        "people_now": len(boxes),
-                        "tracks":     len(tracks),
-                        "fps":        round(float(np.mean(fps_buf)), 1),
+                        "time_sec":     round(fid / FPS, 1),
+                        "duration_sec": round(TOTAL / FPS, 1) if TOTAL and FPS else None,
+                        "people_now":   len(boxes),
+                        "tracks":       len(tracks),
+                        "fps":          round(float(np.mean(fps_buf)), 1),
                     },
-                })
+                }
+                try:
+                    update["live_places"] = running_places(
+                        shops, tracks, sampler.samples, W, H, FPS, stride, fid,
+                        stay_sec, stop_sec, memory_sec, use_reid)
+                except Exception:
+                    traceback.print_exc()
+                jobs.update(job_id, update)
 
             fid += 1
             k += 1
 
         cap.release()
+
+        try:
+            jobs.update(job_id, {"live_places": running_places(
+                shops, tracks, sampler.samples, W, H, FPS, stride, max(fid - 1, 0),
+                stay_sec, stop_sec, memory_sec, use_reid)})
+        except Exception:
+            traceback.print_exc()
 
         save_tracks(job_dir, {"width": W, "height": H, "fps": FPS, "stride": stride, "last_fid": fid - 1,
                               "tracks": tracks, "signatures": sampler.samples})

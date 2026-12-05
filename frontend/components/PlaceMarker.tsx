@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle, ArrowLeftRight, Check, DoorOpen, Footprints, Loader2, MapPin, Maximize2, Plus, Trash2, Undo2, ZoomIn, ZoomOut,
+  AlertTriangle, ArrowLeftRight, Check, DoorOpen, Footprints, Loader2, MapPin, Maximize2, Pentagon, Plus, Trash2, Undo2, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import clsx from 'clsx';
 import type { Place, Point } from '@/lib/api';
@@ -11,10 +11,11 @@ import { PlaceMarks, SHOP_COLORS, type ShopMark } from '@/components/PlaceMarks'
 /* A shop while it is being marked: any part may still be missing. */
 export type PlaceDraft = ShopMark;
 
-// Same limits as backend/places.py (MAX_PLACES, MAX_FRONT_POINTS, MIN_DOOR_LEN, MIN_INSIDE_DIST, MIN_FRONT_AREA),
-// so a bad mark is caught here and not after a large video has been uploaded
+// Same limits as backend/places.py (MAX_PLACES, MAX_FRONT_POINTS, MAX_INTERIOR_POINTS, MIN_DOOR_LEN,
+// MIN_INSIDE_DIST, MIN_FRONT_AREA), so a bad mark is caught here and not after a large video has been uploaded
 const MAX_SHOPS = 8;
 const MAX_FRONT_POINTS = 32;
+const MAX_INTERIOR_POINTS = 32;
 const MIN_DOOR_LEN = 0.02;
 const MIN_INSIDE_DIST = 0.01;
 const MIN_FRONT_AREA = 1e-4;
@@ -27,13 +28,46 @@ export function newDraft(existing: PlaceDraft[]): PlaceDraft {
   const used = new Set(existing.map(d => d.name.trim().toLowerCase()));
   let n = existing.length + 1;
   while (used.has(`shop ${n}`)) n++;
-  return { name: `Shop ${n}`, door: [], inside: null, front: [] };
+  return { name: `Shop ${n}`, door: [], inside: null, front: [], interior: [] };
 }
 
 function polygonArea(poly: Point[]): number {
   let s = 0;
   poly.forEach((p, i) => { const q = poly[(i + 1) % poly.length]; s += p[0] * q[1] - q[0] * p[1]; });
   return Math.abs(s) / 2;
+}
+
+function ringDuplicate(poly: Point[]): boolean {
+  return poly.some((p, i) => {
+    const q = poly[(i + 1) % poly.length];
+    return p[0] === q[0] && p[1] === q[1];
+  });
+}
+
+function orient(a: Point, b: Point, c: Point): number {
+  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+function segmentsCross(a: Point, b: Point, c: Point, d: Point): boolean {
+  const o1 = orient(a, b, c), o2 = orient(a, b, d), o3 = orient(c, d, a), o4 = orient(c, d, b);
+  if (o1 * o2 < 0 && o3 * o4 < 0) return true;
+  const between = (p: Point, q: Point, r: Point) => Math.abs(orient(p, q, r)) <= 1e-12
+    && r[0] >= Math.min(p[0], q[0]) - 1e-12 && r[0] <= Math.max(p[0], q[0]) + 1e-12
+    && r[1] >= Math.min(p[1], q[1]) - 1e-12 && r[1] <= Math.max(p[1], q[1]) + 1e-12;
+  return (o1 === 0 && between(a, b, c)) || (o2 === 0 && between(a, b, d))
+    || (o3 === 0 && between(c, d, a)) || (o4 === 0 && between(c, d, b));
+}
+
+function outlineInvalid(poly: Point[]): boolean {
+  if (ringDuplicate(poly)) return true;
+  const n = poly.length;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      if (j === i + 1 || (i === 0 && j === n - 1)) continue;
+      if (segmentsCross(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n])) return true;
+    }
+  }
+  return false;
 }
 
 /* What is still wrong with a shop, or null when it is ready. */
@@ -47,6 +81,10 @@ export function draftProblem(d: PlaceDraft): string | null {
   if (away < MIN_INSIDE_DIST) return 'the inside pin is on the door line';
   if (d.front.length > 0 && d.front.length < 3) return 'the front area needs 3 points, or clear it';
   if (d.front.length >= 3 && polygonArea(d.front) < MIN_FRONT_AREA) return 'the front area is too small';
+  const area = d.interior ?? [];
+  if (area.length > 0 && area.length < 3) return 'the shop area needs 3 points, or clear it';
+  if (area.length >= 3 && polygonArea(area) < MIN_FRONT_AREA) return 'the shop area is too small';
+  if (area.length >= 3 && outlineInvalid(area)) return 'the shop area crosses itself';
   return null;
 }
 
@@ -63,14 +101,15 @@ export const toPlaces = (ds: PlaceDraft[]): Place[] => ds.map(d => ({
   door: [d.door[0], d.door[1]],
   inside: d.inside as Point,
   front: d.front,
+  interior: d.interior ?? [],
 }));
 
 /* Marks that were used for a job, ready to be edited again. */
 export const toDrafts = (places: Place[]): PlaceDraft[] => places.map(p => ({
-  name: p.name, door: [...p.door], inside: p.inside, front: [...p.front],
+  name: p.name, door: [...p.door], inside: p.inside, front: [...p.front], interior: [...(p.interior ?? [])],
 }));
 
-type Tool = 'door' | 'inside' | 'front' | null;
+type Tool = 'door' | 'inside' | 'front' | 'area' | null;
 
 /* The step a shop is waiting for, so the editor can carry on where the user left off. */
 const nextStep = (d?: PlaceDraft): Tool => (!d || d.door.length < 2 ? 'door' : d.inside ? null : 'inside');
@@ -82,7 +121,7 @@ function flipped(d: PlaceDraft): Point | null {
   return [clamp01(a[0] + b[0] - d.inside[0]), clamp01(a[1] + b[1] - d.inside[1])];
 }
 
-type Drag = { kind: 'door' | 'pin' | 'front'; idx: number; moved: boolean };
+type Drag = { kind: 'door' | 'pin' | 'front' | 'area'; idx: number; moved: boolean };
 
 /* Mark the shops on one frame of the video. Door line: two points on the floor at the doorway. Pin: one click
    inside the shop; it sets which side is in, which way people walk in, and how deep the shop area is, and the
@@ -221,8 +260,10 @@ export function PlaceMarker({ source, drafts, onChange }: {
     } else if (tool === 'inside') {
       commit(edit(active, x => ({ ...x, inside: p })));
       setTool(null);
-    } else if (d.front.length < MAX_FRONT_POINTS) {
+    } else if (tool === 'front' && d.front.length < MAX_FRONT_POINTS) {
       commit(edit(active, x => ({ ...x, front: [...x.front, p] })));
+    } else if (tool === 'area' && (d.interior ?? []).length < MAX_INTERIOR_POINTS) {
+      commit(edit(active, x => ({ ...x, interior: [...(x.interior ?? []), p] })));
     }
   };
 
@@ -243,7 +284,8 @@ export function PlaceMarker({ source, drafts, onChange }: {
     }
     onChange(edit(active, d => dr.kind === 'door' ? { ...d, door: d.door.map((q, k) => (k === dr.idx ? p : q)) }
       : dr.kind === 'pin' ? { ...d, inside: p }
-      : { ...d, front: d.front.map((q, k) => (k === dr.idx ? p : q)) }));
+      : dr.kind === 'front' ? { ...d, front: d.front.map((q, k) => (k === dr.idx ? p : q)) }
+      : { ...d, interior: (d.interior ?? []).map((q, k) => (k === dr.idx ? p : q)) }));
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
@@ -278,6 +320,7 @@ export function PlaceMarker({ source, drafts, onChange }: {
     else if (e.key === '1') selectTool('door');
     else if (e.key === '2' && drafts[active]?.door.length === 2) selectTool('inside');
     else if (e.key === '3') selectTool('front');
+    else if (e.key === '4') selectTool('area');
   };
   const keyRef = useRef(onKey);
   keyRef.current = onKey;
@@ -318,6 +361,7 @@ export function PlaceMarker({ source, drafts, onChange }: {
     if (tool === 'door' && d.door.length === 1) return { ...d, door: [d.door[0], cursor.p] };
     if (tool === 'inside' && d.door.length === 2) return { ...d, inside: cursor.p };
     if (tool === 'front' && d.front.length >= 2) return { ...d, front: [...d.front, cursor.p] };
+    if (tool === 'area' && (d.interior ?? []).length >= 1) return { ...d, interior: [...(d.interior ?? []), cursor.p] };
     return d;
   });
 
@@ -325,6 +369,9 @@ export function PlaceMarker({ source, drafts, onChange }: {
     tool === 'door'   ? (cur?.door.length ? 'Click the other end of the door line, on the floor at the doorway' : 'Click one end of the door line, on the floor where the shop meets the walkway') :
     tool === 'inside' ? 'Click inside the shop, the way people walk in. The shaded area is what counts as inside' :
     tool === 'front'  ? 'Click the corners of the floor area in front of the shop, then press Done' :
+    tool === 'area'   ? ((cur?.interior ?? []).length >= 3
+      ? 'Click another corner, or press Save to close the shop area'
+      : 'Click the corners of the shop floor. Save closes the outline') :
     'Drag a point to adjust it. Scroll to zoom. Esc stops drawing';
 
   const step = (t: Exclude<Tool, null>, label: string, Icon: typeof DoorOpen, done: boolean, off = false) => (
@@ -338,8 +385,9 @@ export function PlaceMarker({ source, drafts, onChange }: {
 
   const handle = (p: Point, kind: Drag['kind'], idx: number) => {
     const [x, y] = [p[0] * size.w, p[1] * size.h];
+    const draggable = kind === 'area' ? tool === null || tool === 'area' : !tool;
     return (
-      <g key={`${kind}${idx}`} style={{ pointerEvents: tool ? 'none' : 'all', cursor: 'grab' }} onPointerDown={e => startDrag(e, kind, idx)}>
+      <g key={`${kind}${idx}`} style={{ pointerEvents: draggable ? 'all' : 'none', cursor: 'grab' }} onPointerDown={e => startDrag(e, kind, idx)}>
         <circle cx={x} cy={y} r={16 * unit} fill="transparent" />
         <circle cx={x} cy={y} r={kind === 'pin' ? 7 * unit : 5.5 * unit} fill="#fff" stroke={color} strokeWidth={2 * unit} />
       </g>
@@ -379,13 +427,31 @@ export function PlaceMarker({ source, drafts, onChange }: {
           {step('door', 'Door', DoorOpen, cur.door.length === 2)}
           {step('inside', 'Inside', MapPin, cur.inside !== null, cur.door.length < 2)}
           {step('front', 'Front', Footprints, cur.front.length >= 3)}
+          {step('area', 'Shop area', Pentagon, (cur.interior ?? []).length >= 3)}
           {tool === 'front' && (
             <button onClick={() => setTool(null)}
               className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-cv-accent text-cv-accent hover:bg-cv-accent/5">Done</button>
           )}
+          {tool === 'area' && (
+            <>
+              <button onClick={() => setTool(null)} disabled={(cur.interior ?? []).length < 3}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-cv-accent text-cv-accent hover:bg-cv-accent/5 disabled:opacity-40 disabled:cursor-not-allowed">Save</button>
+              <button onClick={() => commit(edit(active, x => ({ ...x, interior: (x.interior ?? []).slice(0, -1) })))}
+                disabled={(cur.interior ?? []).length === 0}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-cv-border text-cv-text hover:border-cv-accent/40 disabled:opacity-40 disabled:cursor-not-allowed">Undo point</button>
+            </>
+          )}
+          {(cur.interior ?? []).length >= 3 && tool !== 'area' && (
+            <button onClick={() => selectTool('area')}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-cv-border text-cv-text hover:border-cv-accent/40">Edit polygon</button>
+          )}
           {cur.front.length > 0 && tool !== 'front' && (
             <button onClick={() => commit(edit(active, x => ({ ...x, front: [] })))}
               className="px-2 py-1.5 text-xs text-cv-sub hover:text-cv-red">Clear front</button>
+          )}
+          {(cur.interior ?? []).length > 0 && (
+            <button onClick={() => commit(edit(active, x => ({ ...x, interior: [] })))}
+              className="px-2 py-1.5 text-xs text-cv-sub hover:text-cv-red">Clear polygon</button>
           )}
           <button onClick={() => commit(edit(active, x => ({ ...x, inside: flipped(x) })))} disabled={!cur.inside}
             title="Move the pin to the other side of the door"
@@ -409,12 +475,13 @@ export function PlaceMarker({ source, drafts, onChange }: {
             style={{ width: box, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, transformOrigin: '0 0' }}>
             <canvas ref={canvasRef} className="block w-full h-full" />
             <svg viewBox={`0 0 ${size.w} ${size.h}`} className="absolute inset-0 w-full h-full" style={{ pointerEvents: 'none' }}>
-              <PlaceMarks marks={shown} width={size.w} height={size.h} unit={unit} active={active} />
+              <PlaceMarks marks={shown} width={size.w} height={size.h} unit={unit} active={active} drafting={tool === 'area'} />
               {cur && (
                 <g>
                   {cur.door.map((p, k) => handle(p, 'door', k))}
                   {cur.inside && handle(cur.inside, 'pin', 0)}
                   {cur.front.map((p, k) => handle(p, 'front', k))}
+                  {(cur.interior ?? []).map((p, k) => handle(p, 'area', k))}
                 </g>
               )}
             </svg>

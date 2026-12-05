@@ -8,6 +8,8 @@ The user marks each shop on the floor of one frame:
   * a door line (two points) plus one "inside" pin. The pin says which side is in, which way people
     walk into the shop (door middle to pin) and how deep the shop area is (that far from the line)
   * optionally a polygon on the floor in front of the shop
+  * optionally a polygon of the shop floor. When it is drawn, a stay is measured inside it and an
+    exit is recorded only after a confirmed entry. With none, the door-depth area is used as before.
 
 Only the FEET of a person are tested against these marks. A body standing in front of a
 shop covers the shop's pixels without being in it; the feet are on the floor and say where
@@ -21,8 +23,14 @@ Events, per person and shop:
   enter  the feet cross the door line heading toward the pin and then stay in the shop area for
          `stay_sec`, or the track ends at the door or in the shop area (the person walked in and
          is out of view). Walking on past the shop area, or out of the picture, is not an entry.
-  peek   crossed in and straight back out within `stay_sec`: shown, but not counted
-  exit   the feet cross the door line heading away from the pin
+         When a shop polygon is drawn, a stay of `stay_sec` inside it is an entry even if the
+         crossing heads along the door rather than toward the pin.
+  peek   crossed in and straight back out within `stay_sec`: shown, but not counted. With a
+         polygon, two samples inside it are enough; the direction check is not.
+  short  with a polygon only: inside it for at least `SHORT_SEC` and under `stay_sec`, then left
+         it, with no return through the door. Shown, and not an entry, an exit, or a journey step.
+  exit   the feet cross the door line heading away from the pin. With a polygon, only after an entry.
+         The time is the doorway crossing. `left_s` on the entry is when the feet last stood in the polygon.
   stop   at least `stop_sec` standing (nearly) still in one stretch in the front area
 """
 
@@ -33,9 +41,13 @@ import numpy as np
 
 MAX_PLACES = 8
 MAX_FRONT_POINTS = 32
+MAX_INTERIOR_POINTS = 32
 MIN_DOOR_LEN = 0.02       # a door line shorter than this share of the frame is a misclick
 MIN_INSIDE_DIST = 0.01    # the inside point must not sit on the door line
 MIN_FRONT_AREA = 1e-4     # share of the frame
+MIN_INTERIOR_AREA = MIN_FRONT_AREA
+INTERIOR_LEAVE_OBS = 2    # samples on one side of a shop polygon before a stay is cut, or presence counts
+SHORT_SEC = 1.0           # polygon time, under stay_sec and with no return through the door, that is a short visit
 
 BAND_BODY = 0.1           # dead band either side of the door line, as a share of the person's height there
 MIN_BUFFER_PX = 2.0
@@ -94,6 +106,64 @@ def polygon_area(poly) -> float:
     return abs(s) / 2.0
 
 
+def _ring_duplicate(poly) -> bool:
+    """A corner repeated on the next edge, including the edge that closes the ring."""
+    n = len(poly)
+    return any(poly[i] == poly[(i + 1) % n] for i in range(n))
+
+
+def _orient(a, b, c) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _segments_cross(a, b, c, d) -> bool:
+    """True when segments ab and cd cross or overlap. Shared endpoints of adjacent edges are not passed here."""
+    o1, o2 = _orient(a, b, c), _orient(a, b, d)
+    o3, o4 = _orient(c, d, a), _orient(c, d, b)
+    if o1 * o2 < 0 and o3 * o4 < 0:
+        return True
+
+    def between(p, q, r) -> bool:
+        if abs(_orient(p, q, r)) > 1e-12:
+            return False
+        return (min(p[0], q[0]) - 1e-12 <= r[0] <= max(p[0], q[0]) + 1e-12
+                and min(p[1], q[1]) - 1e-12 <= r[1] <= max(p[1], q[1]) + 1e-12)
+
+    return ((o1 == 0 and between(a, b, c)) or (o2 == 0 and between(a, b, d))
+            or (o3 == 0 and between(c, d, a)) or (o4 == 0 and between(c, d, b)))
+
+
+def _self_intersects(poly) -> bool:
+    n = len(poly)
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        for j in range(i + 1, n):
+            if j == i + 1 or (i == 0 and j == n - 1):
+                continue
+            c, d = poly[j], poly[(j + 1) % n]
+            if _segments_cross(a, b, c, d):
+                return True
+    return False
+
+
+def _parse_interior(raw, name: str) -> List[List[float]]:
+    """The optional shop-floor polygon. Missing or empty means the door-depth area is used."""
+    if raw is None:
+        raw = []
+    if not isinstance(raw, list) or len(raw) > MAX_INTERIOR_POINTS or 0 < len(raw) < 3:
+        raise ValueError(f"'{name}': the shop area needs 3 to {MAX_INTERIOR_POINTS} points")
+    interior = [_point(q) for q in raw]
+    if not interior:
+        return []
+    if polygon_area(interior) < MIN_INTERIOR_AREA:
+        raise ValueError(f"'{name}': the shop area is too small")
+    if _ring_duplicate(interior):
+        raise ValueError(f"'{name}': the shop area has repeated corners")
+    if _self_intersects(interior):
+        raise ValueError(f"'{name}': the shop area crosses itself")
+    return interior
+
+
 def parse_places(raw) -> List[dict]:
     """Check the shops sent by the browser and return them in a clean form. Raises ValueError."""
     if not isinstance(raw, list) or not raw:
@@ -132,7 +202,9 @@ def parse_places(raw) -> List[dict]:
         if front and polygon_area(front) < MIN_FRONT_AREA:
             raise ValueError(f"'{name}': the front area is too small")
 
-        places.append({"id": f"S{i + 1}", "name": name, "door": [a, b], "inside": inside, "front": front})
+        interior = _parse_interior(p.get("interior"), name)
+        places.append({"id": f"S{i + 1}", "name": name, "door": [a, b], "inside": inside,
+                       "front": front, "interior": interior})
     return places
 
 
@@ -182,6 +254,7 @@ def to_pixels(places: List[dict], w: int, h: int) -> List[dict]:
             "pin": pin, "inward": (vx / depth, vy / depth),
             "region": [a, b, (b[0] + vx, b[1] + vy), (a[0] + vx, a[1] + vy)],
             "front": [(x * w, y * h) for x, y in p["front"]],
+            "interior": [(x * w, y * h) for x, y in p.get("interior") or []],
         })
     return out
 
@@ -409,6 +482,65 @@ def _seconds_in_region(pts: list, start: int, stop: int, region: list, fps: floa
     return (end - since) / fps
 
 
+def _confirmed_inside(pts: list, start: int, stop: int, poly: list) -> bool:
+    """True once the feet have been inside the polygon for INTERIOR_LEAVE_OBS samples in a row."""
+    run = 0
+    for k in range(start, min(stop, len(pts))):
+        if point_in_polygon(poly, (pts[k][1], pts[k][2])):
+            run += 1
+            if run >= INTERIOR_LEAVE_OBS:
+                return True
+        else:
+            run = 0
+    return False
+
+
+def _interior_occupancy(pts: list, start: int, stop: int, poly: list, fps: float, since: float,
+                        until: Optional[float]):
+    """
+    Time in the shop polygon after a crossing, the frame of the last sample inside it, and whether two
+    samples outside it ended the stay. One sample outside does not end the stay. A gap counts for at most
+    MAX_GAP_SEC. The sample on the door line does not have to fall inside the polygon: the clock starts
+    when the feet are inside.
+    """
+    if start >= stop:
+        return 0.0, None, False
+    first = last = None
+    outs = 0
+    left = False
+    for k in range(start, stop):
+        if point_in_polygon(poly, (pts[k][1], pts[k][2])):
+            if first is None:
+                first = k
+            last = k
+            outs = 0
+        else:
+            outs += 1
+            if first is not None and outs >= INTERIOR_LEAVE_OBS:
+                left = True
+                break
+    if first is None:
+        return 0.0, None, False
+    prev = since if first == start else pts[first][0]
+    total = 0.0
+    for k in range(first, last + 1):
+        t = pts[k][0]
+        if t > prev:
+            total += min((t - prev) / fps, MAX_GAP_SEC)
+            prev = t
+    if not left:
+        end_t = pts[stop - 1][0] if until is None else until
+        if end_t > prev:
+            total += min((end_t - prev) / fps, MAX_GAP_SEC)
+    return total, pts[last][0], left
+
+
+def _seconds_in_interior(pts: list, start: int, stop: int, poly: list, fps: float, since: float,
+                         until: Optional[float]) -> float:
+    """How long the feet stay in the shop polygon after a crossing. See `_interior_occupancy`."""
+    return _interior_occupancy(pts, start, stop, poly, fps, since, until)[0]
+
+
 def _vanished_at_door(pts: list, shop: dict, frame: tuple) -> bool:
     """Whether a track ended where a person would go into the shop: at the door or in the shop area, and not
     at the edge of the picture (someone who walks out of the frame has not gone into a shop)."""
@@ -420,12 +552,58 @@ def _vanished_at_door(pts: list, shop: dict, frame: tuple) -> bool:
             or _distance_to_segment(shop["a"], shop["b"], (x, y)) <= DOOR_ZONE_BODY * body)
 
 
+def _vanished_in_shop(pts: list, shop: dict, frame: tuple) -> bool:
+    """Door-zone vanish, and, when a shop polygon is drawn, vanishing inside that polygon too."""
+    if _vanished_at_door(pts, shop, frame):
+        return True
+    interior = shop.get("interior") or []
+    if not interior:
+        return False
+    _, x, y, _, body = pts[-1]
+    margin = max(EDGE_PX, EDGE_BODY * body)
+    if x <= margin or x >= frame[0] - margin or y >= frame[1] - margin:
+        return False
+    return point_in_polygon(interior, (x, y))
+
+
+def events_while_running(events: List[dict], tracks: dict, fps: float, now_fid: float) -> List[dict]:
+    """
+    The events from `analyze` that are already confirmed while frames are still being read.
+
+    `analyze` is told the picture has ended, so a person still at a door becomes an entry with reason
+    `end_of_video`, and a track seen a moment ago can become a `vanish` entry. Neither has happened yet
+    while the video is open. A stay, an exit, a peek, a short visit and a stop do not depend on that,
+    so they pass through unchanged. This does not re-decide a crossing.
+    """
+    gap = VANISH_GAP_SEC * fps
+    fresh = {tid for tid, obs in tracks.items() if obs and now_fid - obs[-1][0] < gap}
+    kept = []
+    for e in events:
+        if e.get("event") == "enter" and e.get("reason") == "end_of_video":
+            continue
+        if e.get("event") == "enter" and e.get("reason") == "vanish" and e.get("track_id") in fresh:
+            continue
+        kept.append(e)
+    return kept
+
+
 def shop_events(pts: list, shop: dict, fps: float, stay_sec: float, last_fid: float, frame: tuple) -> List[dict]:
-    """Enter, peek and exit events of one track at one shop. frame is the picture's (width, height) in pixels."""
+    """
+    Enter, peek, short and exit events of one track at one shop. frame is (width, height) in pixels.
+    With no shop polygon this is the door line, the direction check and the door-depth area, as before.
+    With one, sustained time inside the polygon is an entry without the direction check, a return through
+    the door before `stay_sec` after two samples inside is a peek, and leaving the polygon after at least
+    SHORT_SEC with no return through the door is a short visit. Anything else still needs the direction
+    check. Being inside the polygon, with no inward crossing, is not an entry. Vanishing in the door zone
+    after an inward crossing still is. An exit is kept only after an entry, and its time is the doorway
+    crossing; `left_s` on the entry is the last sample inside the polygon.
+    """
     out = []
     crossings = door_crossings(pts, shop)
     first_fid, end_fid = pts[0][0], pts[-1][0]
     skip_out = False   # the way back out of an inward crossing that did not count
+    interior = shop.get("interior") or []
+    entered = False    # a confirmed entry on this track; a polygon exit needs one
     for n, c in enumerate(crossings):
         cos = _heading(pts, c["i0"], c["i1"], shop["inward"])
         age = (c["fid"] - first_fid) / fps
@@ -434,30 +612,63 @@ def shop_events(pts: list, shop: dict, fps: float, stay_sec: float, last_fid: fl
         if c["dir"] == "out":
             if skip_out:       # the way back from a peek, or from a crossing that did not count
                 skip_out = False
-            elif cos <= -ENTRY_COS:
+            elif cos <= -ENTRY_COS and (not interior or entered):
                 out.append({**ev, "event": "exit", "reason": "",
                             "confidence": _confidence(c["estimated"], "", age, c["weak"])})
             continue
 
         nxt = crossings[n + 1] if n + 1 < len(crossings) else None
+        floor = {}
+        if interior:
+            stop = nxt["i0"] + 1 if nxt else len(pts)
+            until = nxt["fid"] if nxt else None
+            seconds, left_fid, departed = _interior_occupancy(
+                pts, c["i1"], stop, interior, fps, c["fid"], until)
+            confirmed = _confirmed_inside(pts, c["i1"], stop, interior)
+            door_span = ((nxt["fid"] if nxt else end_fid) - c["fid"]) / fps
+            if left_fid is not None:
+                floor = {"left_s": round(left_fid / fps, 2), "inside_s": round(seconds, 2)}
+            if seconds >= stay_sec:
+                entered = True
+                out.append({**ev, **floor, "event": "enter", "reason": "stay",
+                            "confidence": _confidence(c["estimated"], "stay", age, c["weak"])})
+                continue
+            if confirmed and nxt is not None and door_span < stay_sec:
+                out.append({**ev, "event": "peek", "reason": "back out",
+                            "confidence": _confidence(c["estimated"], "", age, c["weak"])})
+                skip_out = True
+                continue
+            if confirmed and seconds >= SHORT_SEC and departed and nxt is None:
+                out.append({**ev, **floor, "event": "short", "reason": "left polygon",
+                            "duration_s": round(seconds, 2),
+                            "confidence": _confidence(c["estimated"], "", age, c["weak"])})
+                continue
         if cos < ENTRY_COS:   # walking along the door, not toward the shop
             skip_out = nxt is not None
             continue
         inside_sec = ((nxt["fid"] if nxt else end_fid) - c["fid"]) / fps
         if nxt is not None and inside_sec < stay_sec:
-            out.append({**ev, "event": "peek", "reason": "back out",
-                        "confidence": _confidence(c["estimated"], "", age, c["weak"])})
+            seen = (not interior or _confirmed_inside(pts, c["i1"], nxt["i0"] + 1, interior))
+            if seen:
+                out.append({**ev, "event": "peek", "reason": "back out",
+                            "confidence": _confidence(c["estimated"], "", age, c["weak"])})
             skip_out = True
             continue
         stop = nxt["i0"] + 1 if nxt else len(pts)
-        if _seconds_in_region(pts, c["i1"], stop, shop["region"], fps, c["fid"], nxt["fid"] if nxt else None) >= stay_sec:
+        until = nxt["fid"] if nxt else None
+        if interior:
+            stayed = _seconds_in_interior(pts, c["i1"], stop, interior, fps, c["fid"], until) >= stay_sec
+        else:
+            stayed = _seconds_in_region(pts, c["i1"], stop, shop["region"], fps, c["fid"], until) >= stay_sec
+        if stayed:
             reason = "stay"
-        elif nxt is None and _vanished_at_door(pts, shop, frame):
+        elif nxt is None and _vanished_in_shop(pts, shop, frame):
             reason = "vanish" if last_fid - end_fid >= VANISH_GAP_SEC * fps else "end_of_video"
         else:                 # walked on past the shop area, or out of the picture
             skip_out = nxt is not None
             continue
-        out.append({**ev, "event": "enter", "reason": reason,
+        entered = True
+        out.append({**ev, **floor, "event": "enter", "reason": reason,
                     "confidence": _confidence(c["estimated"], reason, age, c["weak"])})
     return out
 

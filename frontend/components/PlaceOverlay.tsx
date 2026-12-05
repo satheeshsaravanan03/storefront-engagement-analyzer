@@ -67,7 +67,7 @@ export function PlaceOverlay({ src, places }: { src: string; places: Place[] }) 
             </a>
           </div>
         )}
-        <video ref={videoRef} src={src} controls autoPlay loop muted playsInline
+        <video ref={videoRef} src={src} controls playsInline preload="metadata"
           className="w-full h-full object-contain" style={{ display: error ? 'none' : 'block' }}
           onLoadedMetadata={measure} onLoadedData={() => { measure(); setLoaded(true); }} onError={() => setError(true)} />
         {rect && shops && (

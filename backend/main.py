@@ -56,6 +56,7 @@ import faces
 import meta
 import places
 import serp
+from listing import mall_visitor_count
 
 # ── App setup ─────────────────────────────────────────────────
 app = FastAPI(
@@ -80,7 +81,7 @@ OUTPUT_BASE = Path(os.environ.get("OUTPUT_DIR", "/tmp/crowdvision_output"))
 OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
 
 # Fields kept in <job_dir>/job.json so past jobs survive a restart
-_PERSIST_SKIP = {"preview_frame", "frame_data", "recomputing"}
+_PERSIST_SKIP = {"preview_frame", "frame_data", "recomputing", "live_places"}
 
 
 def _save_job(job_id: str):
@@ -241,6 +242,7 @@ async def list_jobs():
             "engaged":      sum(1 for v in viewers if v.get("behaviour") == "engaged"),
             "strong":       sum(1 for v in viewers if v.get("behaviour") == "strong"),
             "entered":      stats.get("entered"),
+            "visitor_count": mall_visitor_count(job),
             "error":        job.get("error"),
         })
     rows.sort(key=lambda r: r["created_at"], reverse=True)
@@ -476,8 +478,10 @@ async def stream_status(job_id: str):
             if not job:
                 break
 
-            # the frame, the progress and the phase: mall places jobs keep working after the last frame
-            current = (job.get("processed_frames", 0), job.get("progress", 0), job.get("phase"))
+            # the frame, the progress, the phase and how many shop events are confirmed so far
+            live = job.get("live_places") or {}
+            current = (job.get("processed_frames", 0), job.get("progress", 0), job.get("phase"),
+                       len(live.get("events") or []))
             status = job.get("status", "queued")
 
             # Send update if anything the client shows changed OR status changed
@@ -626,6 +630,10 @@ def _build_response(job_id: str, job: dict) -> dict:
         "created_at":        job.get("created_at"),
         "mode":              job.get("mode", "stand"),
     }
+    # Confirmed shop events so far. A full snapshot, replaced on every update, so a reconnect
+    # cannot add the same entry twice. The finished job sends places_result instead.
+    if job.get("status") != "done" and isinstance(job.get("live_places"), dict):
+        resp["live_places"] = job["live_places"]
 
     if job.get("status") == "done":
         resp["stats"]  = job.get("stats")

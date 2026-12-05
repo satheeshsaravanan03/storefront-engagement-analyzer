@@ -3,7 +3,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  Upload, Play, AlertTriangle, CheckCircle2,
+  Upload, Play, Pause, AlertTriangle, CheckCircle2,
   Loader2, Sliders, X, Download, Zap, Film,
   ChevronDown, Plus, Eye, Store,
 } from 'lucide-react';
@@ -11,10 +11,10 @@ import { uploadVideo, streamJobUpdates, checkBackendHealth, type AnalysisMode, t
 import { SummaryCards, UploadedVideo, ViewersTable } from '@/components/EngagementResults';
 import { MatchedLeads } from '@/components/MatchedLeads';
 import { PlaceMarker, draftsReady, newDraft, toPlaces, type PlaceDraft } from '@/components/PlaceMarker';
-import { AnnotatedVideo } from '@/components/AnnotatedVideo';
+import { AnnotatedVideo, MallResultVideos } from '@/components/AnnotatedVideo';
 import { PlaceMarks } from '@/components/PlaceMarks';
 import { fitRect } from '@/lib/fit';
-import { PlaceResults } from '@/components/PlaceResults';
+import { LivePlacesBoard, PlaceResults } from '@/components/PlaceResults';
 import { AppShell } from '@/components/AppShell';
 import clsx from 'clsx';
 
@@ -239,7 +239,7 @@ function StartButton({ onStart, canStart, starting, backendOnline, note }: {
           : <><Play size={16} fill="currentColor" /> Analyse video</>}
       </button>
       <p className={clsx('text-center text-sm mt-2.5', backendOnline === false ? 'text-cv-red' : 'text-cv-sub')}>
-        {backendOnline === false ? 'Backend offline. Run: uvicorn main:app --port 8000'
+        {backendOnline === false ? 'Analysis service is not running. Please try again later.'
           : note ?? 'Ready. The analysis runs on the backend.'}
       </p>
     </div>
@@ -331,7 +331,7 @@ const STAND_TIPS = [
   'People far away or turned away are not counted',
   'Keep videos under 100 MB for fast processing',
   'Set the thresholds before uploading; they apply to the whole analysis',
-  'Every analysis is saved on the Jobs page',
+  'Every analysis is saved on the History page',
 ];
 const PLACES_TIPS = [
   'Use a fixed camera, high up, that sees the floor and every shop door; a moving camera breaks the marks',
@@ -339,7 +339,7 @@ const PLACES_TIPS = [
   'Click inside the shop to say which side is in; check the IN arrow points into the shop',
   'Mark a front area too, to count people who stop at a shop without going in',
   'Mall videos take longer to analyse than stand videos: people are small and the whole frame is searched',
-  'Every analysis is saved on the Jobs page',
+  'Every analysis is saved on the History page',
 ];
 
 function TipsAccordion({ tips }: { tips: string[] }) {
@@ -366,6 +366,18 @@ function LivePreview({ result, marks }: { result: AnalysisResult; marks?: Place[
   const fd = result.frame_data;
   const places = result.mode === 'places';
   const pct = Math.round(result.progress ?? 0);
+  const [paused, setPaused] = useState(false);
+  const [heldFrame, setHeldFrame] = useState<string | undefined>();
+  useEffect(() => {
+    if (!paused && result.preview_frame) setHeldFrame(result.preview_frame);
+  }, [paused, result.preview_frame]);
+  const picture = paused ? heldFrame : result.preview_frame;
+  const clock = fd?.time_sec != null
+    ? `${Math.floor(fd.time_sec / 60)}:${String(Math.floor(fd.time_sec % 60)).padStart(2, '0')}`
+    : null;
+  const length = fd?.duration_sec != null
+    ? `${Math.floor(fd.duration_sec / 60)}:${String(Math.floor(fd.duration_sec % 60)).padStart(2, '0')}`
+    : null;
 
   // Mall frames are shown whole and in their own shape, with the shops drawn over the picture by the page (as on the
   // finished video). The marks are placed on the picture itself, so they hold for a video of any shape.
@@ -382,6 +394,16 @@ function LivePreview({ result, marks }: { result: AnalysisResult; marks?: Place[
   }, [hasFrame]);
   const natural = places && !!shape;
   const fit = marks && box && shape ? fitRect(box, shape) : null;
+  // people_now is the person boxes on this frame. tracks is every tracker id seen so far, so it is not shown.
+  const metrics = !fd ? [] : places
+    ? (typeof fd.people_now === 'number'
+      ? [{ label: 'People visible now', value: fd.people_now, color: 'text-cv-accent' }]
+      : [])
+    : [
+        { label: 'Looking now',      value: fd.looking_now ?? 0,                      color: 'text-cv-accent' },
+        { label: 'Viewers so far',   value: fd.viewers ?? 0,                          color: 'text-cv-text'   },
+        { label: 'Engaged / strong', value: `${fd.engaged ?? 0} / ${fd.strong ?? 0}`, color: 'text-cv-amber'  },
+      ];
 
   return (
     <div className="space-y-4">
@@ -413,18 +435,18 @@ function LivePreview({ result, marks }: { result: AnalysisResult; marks?: Place[
           <span>
             {pct >= 100 ? 'Finalising...'
               : places ? `${result.phase ?? 'tracking people'}...`.replace(/^./, c => c.toUpperCase())
-              : 'Running pose detection + ByteTrack...'}
+              : 'Reading the video...'}
           </span>
         </div>
       </div>
 
       {/* Live annotated frame streamed from the backend */}
-      {result.preview_frame ? (
+      {picture ? (
         <div ref={boxRef} className="relative rounded-2xl overflow-hidden border border-cv-border bg-black"
           style={natural ? { aspectRatio: `${shape!.w} / ${shape!.h}` } : undefined}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src={`data:image/jpeg;base64,${result.preview_frame}`}
+            src={`data:image/jpeg;base64,${picture}`}
             alt="Live pipeline preview"
             className={places ? 'w-full h-full object-contain' : 'w-full object-cover'}
             style={places ? undefined : { aspectRatio: '16/9' }}
@@ -440,13 +462,23 @@ function LivePreview({ result, marks }: { result: AnalysisResult; marks?: Place[
             </svg>
           )}
           <div className="absolute top-3 left-3 flex items-center gap-1.5 bg-black/75 backdrop-blur-sm px-3 py-1.5 rounded-lg">
-            <div className="w-2 h-2 bg-cv-green rounded-full animate-pulse" />
-            <span className="text-cv-green font-mono text-[11px] font-bold">LIVE PREVIEW</span>
-          </div>
-          <div className="absolute top-3 right-3 bg-black/75 backdrop-blur-sm px-3 py-1.5 rounded-lg">
-            <span className="text-cv-sub font-mono text-[11px]">
-              {(result.fps ?? 0).toFixed(1)} FPS · Frame {result.processed_frames}
+            <div className={clsx('w-2 h-2 rounded-full', paused ? 'bg-cv-amber' : 'bg-cv-green animate-pulse')} />
+            <span className={clsx('font-mono text-[11px] font-bold', paused ? 'text-cv-amber' : 'text-cv-green')}>
+              {paused ? 'PAUSED' : 'LIVE PREVIEW'}
             </span>
+          </div>
+          <div className="absolute top-3 right-3 flex items-center gap-2">
+            {clock && (
+              <div className="bg-black/75 backdrop-blur-sm px-3 py-1.5 rounded-lg">
+                <span className="text-white font-mono text-[11px]">{clock}{length ? ` / ${length}` : ''}</span>
+              </div>
+            )}
+            <button type="button" onClick={() => setPaused(p => !p)}
+              className="bg-black/75 backdrop-blur-sm text-white rounded-lg px-2.5 py-1.5 flex items-center gap-1.5 text-[11px] font-mono"
+              aria-pressed={paused}>
+              {paused ? <Play size={12} /> : <Pause size={12} />}
+              {paused ? 'Play' : 'Pause'}
+            </button>
           </div>
         </div>
       ) : (
@@ -461,19 +493,10 @@ function LivePreview({ result, marks }: { result: AnalysisResult; marks?: Place[
         </div>
       )}
 
-      {/* Live counters under the preview */}
-      {fd && (
+      {/* Live counters under the preview. The clock stays on the picture. */}
+      {metrics.length > 0 && (
         <div className={clsx('grid grid-cols-2 gap-3', places ? 'md:grid-cols-3' : 'md:grid-cols-4')}>
-          {(places ? [
-            { label: 'Video time',           value: `${fd.time_sec.toFixed(1)}s`,       color: 'text-cv-cyan'   },
-            { label: 'People in view',       value: fd.people_now ?? 0,                 color: 'text-cv-accent' },
-            { label: 'Tracks so far',        value: fd.tracks ?? 0,                     color: 'text-cv-text'   },
-          ] : [
-            { label: 'Video time',       value: `${fd.time_sec.toFixed(1)}s`,                  color: 'text-cv-cyan'   },
-            { label: 'Looking now',      value: fd.looking_now ?? 0,                           color: 'text-cv-accent' },
-            { label: 'Viewers so far',   value: fd.viewers ?? 0,                               color: 'text-cv-text'   },
-            { label: 'Engaged / strong', value: `${fd.engaged ?? 0} / ${fd.strong ?? 0}`,      color: 'text-cv-amber'  },
-          ]).map(({ label, value, color }) => (
+          {metrics.map(({ label, value, color }) => (
             <div key={label} className="glow-border bg-cv-card rounded-2xl p-4">
               <p className={clsx('font-display text-2xl', color)}>{value}</p>
               <p className="text-cv-sub text-xs font-mono mt-1">{label}</p>
@@ -559,15 +582,19 @@ function ResultsPanel({ result, jobId, glanceSec, engageSec, strongSec, onChange
         </a>
       </motion.div>
 
-      <AnnotatedVideo result={result} />
-
       {result.mode === 'places' && result.places_result ? (
-        <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15 }}>
-          <PlaceResults result={result.places_result} stats={stats} eventsUrl={result.events_url}
-            jobId={jobId} canAdjust={result.can_adjust} onChanged={onChanged} />
-        </motion.div>
+        <>
+          <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15 }}>
+            <MallResultVideos result={result} jobId={jobId} filename={result.filename} />
+          </motion.div>
+          <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.3 }}>
+            <PlaceResults result={result.places_result} stats={stats} eventsUrl={result.events_url}
+              jobId={jobId} canAdjust={result.can_adjust} onChanged={onChanged} />
+          </motion.div>
+        </>
       ) : (
         <>
+          <AnnotatedVideo result={result} />
           <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15 }}>
             <MatchedLeads jobId={jobId} />
           </motion.div>
@@ -584,12 +611,11 @@ function ResultsPanel({ result, jobId, glanceSec, engageSec, strongSec, onChange
               jobId={jobId}
             />
           </motion.div>
+          <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.3 }}>
+            <UploadedVideo jobId={jobId} filename={result.filename} />
+          </motion.div>
         </>
       )}
-
-      <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.3 }}>
-        <UploadedVideo jobId={jobId} filename={result.filename} />
-      </motion.div>
     </div>
   );
 }
@@ -608,7 +634,13 @@ export default function DashboardPage() {
   const [placeConfig, setPlaceConfig] = useState<PlaceSettings>(DEFAULT_PLACE_SETTINGS);
   const stopStream = useRef<(()=>void)|null>(null);
 
-  useEffect(() => { checkBackendHealth().then(setBackend); }, []);
+  useEffect(() => {
+    let alive = true;
+    const check = () => checkBackendHealth().then(ok => { if (alive) setBackend(ok); });
+    check();
+    const t = setInterval(check, 15000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
 
   // Keep glance <= engage <= strong whichever one the user moves
   const setSetting = useCallback((k: keyof Settings, v: number) => {
@@ -678,9 +710,9 @@ export default function DashboardPage() {
                 : (places ? 'Upload a prerecorded video from a fixed mall camera, mark the shops once, and see who went into, left or stopped at each one.'
                           : 'Upload a prerecorded video from a camera at your product or advertisement to see who looked at it, and for how long.'))}
               {state === 'uploading'  && 'Uploading your video to the backend...'}
-              {state === 'processing' && (places ? 'Detecting and tracking people frame by frame. Preview updates live.'
-                                                  : 'Pose detection + ByteTrack running frame by frame. Preview updates live.')}
-              {state === 'done'       && (places ? 'Entries, exits, stops, the order of visits, the annotated video and CSV are ready below.'
+              {state === 'processing' && (places ? 'The video is being read frame by frame. Confirmed entries, exits and shop-to-shop movements appear below as they are decided.'
+                                                  : 'Reading the video...')}
+              {state === 'done'       && (places ? 'View shop activity, shop-to-shop movement, visitor details, and the analysed video below.'
                                                   : 'Viewers, attention times, behaviour, the annotated video and CSV are ready below.')}
               {state === 'error'      && 'Something went wrong. See error details below.'}
             </p>
@@ -740,8 +772,14 @@ export default function DashboardPage() {
             {/* LIVE PREVIEW during processing */}
             <AnimatePresence>
               {state === 'processing' && (
-                <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}>
+                <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="space-y-5">
                   <LivePreview result={result ?? {} as AnalysisResult} marks={places ? toPlaces(drafts) : undefined} />
+                  {places && result?.live_places && (
+                    <LivePlacesBoard live={result.live_places} />
+                  )}
+                  {places && !result?.live_places && (
+                    <p className="text-cv-sub text-sm font-mono">Shop events appear here once a visit is confirmed.</p>
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>

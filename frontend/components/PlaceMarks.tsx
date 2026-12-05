@@ -6,6 +6,7 @@ export interface ShopMark {
   door: Point[];          // 0 to 2 points
   inside: Point | null;   // the pin
   front: Point[];
+  interior?: Point[];     // shop floor outline; empty while it is not drawn
 }
 
 // One colour per shop, in the order the shops were marked
@@ -36,13 +37,14 @@ function Pill({ text, x, y, color, u, faint }: { text: string; x: number; y: num
 
 /* The marks as SVG, in the frame's own pixel space. `unit` is frame pixels per screen pixel, so lines and
    labels keep the same size on screen at any zoom. Thin and light, so the video underneath stays visible. */
-export function PlaceMarks({ marks, width, height, unit, active, labels = true }: {
+export function PlaceMarks({ marks, width, height, unit, active, labels = true, drafting = false }: {
   marks: ShopMark[];
   width: number;
   height: number;
   unit: number;
   active?: number;
   labels?: boolean;
+  drafting?: boolean;     // the active shop's floor outline is still being drawn
 }) {
   const P = (p: Point): [number, number] => [p[0] * width, p[1] * height];
   const poly = (pts: Point[]) => pts.map(p => P(p).join(',')).join(' ');
@@ -54,6 +56,9 @@ export function PlaceMarks({ marks, width, height, unit, active, labels = true }
         const color = SHOP_COLORS[i % SHOP_COLORS.length];
         const strong = i === active ? 1.35 : 1;
         const area = shopArea(d);
+        const interior = d.interior ?? [];
+        const open = drafting && i === active;
+        const closing = interior.length >= 3 ? [P(interior[interior.length - 1]), P(interior[0])] : null;
         const [a, b] = d.door.length === 2 ? [P(d.door[0]), P(d.door[1])] : [null, null];
         const mid = a && b ? [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] : null;
         const pin = d.inside ? P(d.inside) : null;
@@ -72,6 +77,18 @@ export function PlaceMarks({ marks, width, height, unit, active, labels = true }
                 <polygon points={[a, b, [b[0] - v[0], b[1] - v[1]], [a[0] - v[0], a[1] - v[1]]].map(p => p.join(',')).join(' ')}
                   fill={color} fillOpacity={0.04} stroke={color} strokeOpacity={0.35} strokeWidth={1 * u} strokeDasharray={`${3 * u} ${4 * u}`} />
                 <polygon points={poly(area)} fill={color} fillOpacity={0.16 * strong} />
+              </>
+            )}
+            {interior.length >= 3 && !open && (
+              <polygon points={poly(interior)} fill={color} fillOpacity={0.2 * strong} stroke={color} strokeWidth={2 * u * strong} />
+            )}
+            {open && interior.length >= 2 && (
+              <>
+                <polyline points={poly(interior)} fill="none" stroke={color} strokeWidth={2 * u * strong} />
+                {closing && (
+                  <line x1={closing[0][0]} y1={closing[0][1]} x2={closing[1][0]} y2={closing[1][1]}
+                    stroke={color} strokeOpacity={0.55} strokeWidth={1.5 * u} strokeDasharray={`${4 * u} ${3 * u}`} />
+                )}
               </>
             )}
             {a && b && (

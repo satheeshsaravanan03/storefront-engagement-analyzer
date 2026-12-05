@@ -85,5 +85,39 @@ def test_a_shop_entered_twice_in_a_row_is_one_step_of_the_journey():
 
 def test_no_events_gives_zeroes_not_errors():
     res = journeys.summarize([], [], PLACES)
-    assert all(r["entered"] == 0 for r in res["places"])
+    assert all(r["entered"] == 0 and r["shorts"] == 0 for r in res["places"])
     assert res["overlap_entered"]["people"] == 0 and res["journeys"] == []
+
+
+def test_a_short_visit_is_not_an_entry_a_journey_or_a_transition():
+    evs = EVENTS + [ev(8, "short", "A", 7, duration_s=2.0, reason="left polygon")]
+    res = journeys.summarize(evs, FRONT, PLACES)
+    assert row(res, "A")["shorts"] == 1
+    assert (row(res, "A")["entered"], row(res, "A")["entries"], row(res, "A")["peeks"]) == (3, 4, 0)
+    assert res["transitions"]["A"]["B"] == 2
+    assert all(8 not in j["person_ids"] for j in res["journeys"])
+
+
+def test_shop_to_shop_movement_counts_each_confirmed_pair_once():
+    evs = [
+        ev(1, "enter", "A", 1), ev(1, "exit", "A", 2), ev(1, "enter", "B", 3),                 # one shop, then the next
+        ev(2, "enter", "A", 4), ev(2, "exit", "A", 5), ev(2, "enter", "B", 6),
+        ev(2, "exit", "B", 7), ev(2, "enter", "C", 8),                                         # all three
+        ev(3, "enter", "A", 9), ev(3, "exit", "A", 10),                                        # one shop only
+        ev(4, "peek", "A", 11),                                                                # not an entry
+        ev(5, "short", "B", 12),                                                               # not an entry
+    ]
+    res = journeys.summarize(evs, [], PLACES)
+    assert res["transitions"]["A"]["B"] == 2 and res["transitions"]["B"]["C"] == 1
+    assert res["transitions"]["A"]["C"] == 0
+    assert (row(res, "A")["entries"], row(res, "B")["entries"], row(res, "C")["entries"]) == (3, 2, 1)
+    assert row(res, "A")["peeks"] == 1 and row(res, "B")["shorts"] == 1
+    seen = [pid for j in res["journeys"] for pid in j["person_ids"]]
+    assert 4 not in seen and 5 not in seen
+
+
+def test_a_known_polygon_dwell_is_the_time_inside_and_a_door_span_is_not():
+    polygon = [ev(1, "enter", "A", 3.31, left_s=6.2, inside_s=2.58), ev(1, "exit", "A", 12.25)]
+    door = [ev(1, "enter", "A", 3.31), ev(1, "exit", "A", 12.25)]
+    assert row(journeys.summarize(polygon, [], PLACES), "A")["avg_inside_s"] == 2.6
+    assert row(journeys.summarize(door, [], PLACES), "A")["avg_inside_s"] == 8.9

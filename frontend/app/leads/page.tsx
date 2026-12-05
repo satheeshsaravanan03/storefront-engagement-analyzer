@@ -129,7 +129,7 @@ export default function LeadsPage() {
             <p className="text-xs font-semibold tracking-wider text-cv-accent mb-2">REGISTRY</p>
             <h1 className="font-display text-4xl text-cv-text mb-2">Registered leads</h1>
             <p className="text-cv-sub">
-              People registered with their photo and contact details. Visitors recognised in analysed videos show up under each video in Jobs.
+              People registered with their photo and contact details. Registered leads can be matched with viewers in Stand Attention analysis. View available matches in the corresponding video results in History.
             </p>
           </div>
           <div className="flex items-center gap-3">

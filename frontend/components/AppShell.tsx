@@ -9,7 +9,7 @@ import { checkBackendHealth } from '@/lib/api';
 
 const NAV = [
   { href: '/dashboard', label: 'Upload & Analyse', icon: Upload },
-  { href: '/jobs',      label: 'Jobs',             icon: List },
+  { href: '/jobs',      label: 'History',          icon: List },
   { href: '/leads',     label: 'Leads',            icon: Users },
 ];
 
@@ -28,9 +28,11 @@ function BackendStatus() {
       online          ? 'border-cv-green/30 text-cv-green bg-cv-green/5' :
                         'border-cv-red/30 text-cv-red bg-cv-red/5',
     )}>
-      {online === null ? <Loader2 size={12} className="animate-spin" /> :
-       <span className={clsx('w-2 h-2 rounded-full', online ? 'bg-cv-green' : 'bg-cv-red')} />}
-      {online === null ? 'Checking...' : online ? 'Backend online' : 'Backend offline'}
+      {online === null ? <Loader2 size={12} className="animate-spin shrink-0" /> :
+       <span className={clsx('w-2 h-2 rounded-full shrink-0', online ? 'bg-cv-green' : 'bg-cv-red')} />}
+      <span className="min-w-0 leading-snug">
+        {online === null ? 'Checking...' : online ? 'Backend online' : 'Analysis service is not running'}
+      </span>
     </div>
   );
 }

@@ -7,10 +7,11 @@ import {
   Loader2, Trash2, X, Download, RefreshCw, Plus, Film, AlertTriangle, Search,
 } from 'lucide-react';
 import clsx from 'clsx';
-import { listJobs, deleteJob, getJobStatus, type JobSummary, type AnalysisResult } from '@/lib/api';
-import { EngagementResults, UploadedVideo } from '@/components/EngagementResults';
-import { PlaceResults } from '@/components/PlaceResults';
-import { AnnotatedVideo } from '@/components/AnnotatedVideo';
+import { listJobs, deleteJob, getJobStatus, streamJobUpdates, type JobSummary, type AnalysisResult } from '@/lib/api';
+import { historyStats, keepLiveSnapshot, rowPeople, rowResult, rowSummary } from '@/lib/historyStats';
+import { EngagementResults } from '@/components/EngagementResults';
+import { LivePlacesBoard, PlaceResults } from '@/components/PlaceResults';
+import { AnnotatedVideo, MallResultVideos } from '@/components/AnnotatedVideo';
 import { AppShell } from '@/components/AppShell';
 
 const BACKEND = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000';
@@ -26,17 +27,52 @@ const PILL: Record<Filter, { label: string; cls: string; dot: string }> = {
 const bucket = (j: JobSummary): Filter => (j.status === 'queued' ? 'processing' : j.status);
 
 /* ── Side drawer: viewers of one job ──────────────────────── */
+function AnalysisProgress({ result }: { result: AnalysisResult }) {
+  const pct = Math.max(0, Math.min(100, Math.round(result.progress ?? 0)));
+  const phase = result.phase ? result.phase.replace(/^./, letter => letter.toUpperCase()) : 'Analysing';
+  return (
+    <div className="glow-border bg-cv-card rounded-2xl p-4">
+      <div className="flex items-center justify-between gap-3 mb-2">
+        <span className="text-sm font-semibold text-cv-text">{phase}</span>
+        <span className="font-mono text-sm font-bold text-cv-accent">{pct}%</span>
+      </div>
+      <div className="h-2 bg-cv-border rounded-full overflow-hidden">
+        <div className="h-full bg-cv-accent rounded-full" style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
 function JobDrawer({ job, onClose, onChanged }: { job: JobSummary; onClose: () => void; onChanged: () => void }) {
   const [detail, setDetail] = useState<AnalysisResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const changedRef = useRef(onChanged);
+  changedRef.current = onChanged;
 
-  const load = useCallback(() => {
+  useEffect(() => {
+    let alive = true;
+    let stop = () => {};
+    setDetail(null);
+    setError(null);
     getJobStatus(job.job_id)
-      .then(setDetail)
-      .catch(e => setError(e instanceof Error ? e.message : 'Failed to load job'));
+      .then(first => {
+        if (!alive) return;
+        setDetail(first);
+        if (first.status !== 'queued' && first.status !== 'processing') return;
+        stop = streamJobUpdates(
+          job.job_id,
+          update => { if (alive) setDetail(prev => keepLiveSnapshot(prev, update)); },
+          final => {
+            if (!alive) return;
+            setDetail(final);
+            changedRef.current();
+          },
+          message => { if (alive) setError(message); },
+        );
+      })
+      .catch(e => { if (alive) setError(e instanceof Error ? e.message : 'Failed to load this video'); });
+    return () => { alive = false; stop(); };
   }, [job.job_id]);
-
-  useEffect(() => { setDetail(null); setError(null); load(); }, [load]);
 
   // Freeze the page behind the drawer, and close on Escape
   const closeRef = useRef(onClose);
@@ -75,10 +111,10 @@ function JobDrawer({ job, onClose, onChanged }: { job: JobSummary; onClose: () =
         <div className="sticky top-0 bg-cv-surface/95 backdrop-blur border-b border-cv-border px-6 py-4 flex items-center gap-3 z-10">
           <div className="min-w-0">
             <p className="font-semibold text-cv-text truncate">{job.filename}</p>
-            <p className="text-cv-sub text-xs font-mono">Job {job.job_id} · {new Date(job.created_at * 1000).toLocaleString()}</p>
+            <p className="text-cv-sub text-xs font-mono">{job.job_id} · {new Date(job.created_at * 1000).toLocaleString()}</p>
           </div>
           <div className="ml-auto flex items-center gap-3">
-            {job.status === 'done' && (
+            {(detail?.status ?? job.status) === 'done' && (
               <a href={`${BACKEND}/api/download/${job.job_id}/zip`}
                 className="flex items-center gap-1.5 bg-cv-accent hover:bg-cv-accentL text-white text-xs font-semibold px-3 py-2 rounded-xl transition-colors">
                 <Download size={13} /> ZIP
@@ -99,19 +135,31 @@ function JobDrawer({ job, onClose, onChanged }: { job: JobSummary; onClose: () =
               <p className="text-cv-sub text-xs font-mono whitespace-pre-wrap">{detail.error}</p>
             </div>
           )}
-          {detail?.status === 'done' && (detail.mode === 'places' && detail.places_result ? (
+          {detail && (detail.status === 'queued' || detail.status === 'processing') && (
+            <>
+              <AnalysisProgress result={detail} />
+              {detail.mode === 'places' ? (
+                detail.live_places
+                  ? <LivePlacesBoard live={detail.live_places} />
+                  : <p className="text-cv-sub text-sm">Waiting for the first results...</p>
+              ) : (
+                <p className="text-cv-sub text-sm">Waiting for the first results...</p>
+              )}
+            </>
+          )}
+          {detail?.status === 'done' && detail.mode === 'places' && detail.places_result && (
             <>
               <div className="glow-border bg-cv-card rounded-2xl p-4 flex items-center gap-6 flex-wrap text-sm text-cv-sub">
                 <span className="text-xs font-mono">SETTINGS USED</span>
                 <span>Entered after <span className="font-mono text-cv-text">{detail.stats?.stay_sec ?? 2.5} s</span></span>
                 <span>Stopped after <span className="font-mono text-cv-text">{detail.stats?.stop_sec ?? 3} s</span></span>
               </div>
-              <AnnotatedVideo result={detail} />
+              <MallResultVideos result={detail} jobId={job.job_id} filename={job.filename} />
               <PlaceResults result={detail.places_result} stats={detail.stats} eventsUrl={detail.events_url}
                 jobId={job.job_id} canAdjust={detail.can_adjust} onChanged={updated => { setDetail(updated); onChanged(); }} />
-              <UploadedVideo jobId={job.job_id} filename={job.filename} />
             </>
-          ) : (
+          )}
+          {detail?.status === 'done' && detail.mode !== 'places' && (
             <>
               <div className="glow-border bg-cv-card rounded-2xl p-4 flex items-center gap-6 flex-wrap text-sm text-cv-sub">
                 <span className="text-xs font-mono">THRESHOLDS USED</span>
@@ -132,7 +180,7 @@ function JobDrawer({ job, onClose, onChanged }: { job: JobSummary; onClose: () =
                 filename={job.filename}
               />
             </>
-          ))}
+          )}
         </div>
       </motion.aside>
     </>
@@ -150,7 +198,7 @@ export default function JobsPage() {
 
   const refresh = useCallback(() => {
     listJobs().then(j => { setJobs(j); setError(null); })
-      .catch(e => setError(e instanceof Error ? e.message : 'Failed to load jobs'));
+      .catch(e => setError(e instanceof Error ? e.message : 'Failed to load the video history'));
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
@@ -163,7 +211,7 @@ export default function JobsPage() {
   }, [jobs, refresh]);
 
   const handleDelete = async (j: JobSummary) => {
-    if (!window.confirm(`Delete job ${j.job_id} (${j.filename}) and all its files?`)) return;
+    if (!window.confirm(`Delete ${j.filename} and all its files?`)) return;
     setBusy(j.job_id);
     try {
       await deleteJob(j.job_id);
@@ -177,24 +225,13 @@ export default function JobsPage() {
   };
 
   const all = jobs ?? [];
-  const done = all.filter(j => j.status === 'done');
-  const standDone = done.filter(j => j.mode !== 'places');   // mall places jobs have no viewers to add up
-  const viewers = standDone.reduce((n, j) => n + j.viewers, 0);
-  const engaged = standDone.reduce((n, j) => n + j.engaged + j.strong, 0);
-  const rate = viewers ? Math.round((engaged / viewers) * 100) : 0;
   const count = (f: Filter) => (f === 'all' ? all.length : all.filter(j => bucket(j) === f).length);
+  const kpis = historyStats(all);
 
   const q = query.trim().toLowerCase();
   const rows = all.filter(j =>
     (filter === 'all' || bucket(j) === filter) &&
     (!q || j.filename.toLowerCase().includes(q) || j.job_id.toLowerCase().includes(q)));
-
-  const kpis = [
-    { label: 'Videos analysed',  value: done.length, accent: false },
-    { label: 'Viewers detected', value: viewers,     accent: false },
-    { label: 'Engaged or more',  value: engaged,     accent: true  },
-    { label: 'Engagement rate',  value: `${rate}%`,  accent: false },
-  ];
 
   return (
     <AppShell>
@@ -203,7 +240,7 @@ export default function JobsPage() {
           <div>
             <p className="text-xs font-semibold tracking-wider text-cv-accent mb-2">HISTORY</p>
             <h1 className="font-display text-4xl text-cv-text mb-2">Uploaded videos</h1>
-            <p className="text-cv-sub">One record per analysed video. Select a row to see its viewers.</p>
+            <p className="text-cv-sub">Select a video to see its results.</p>
           </div>
           <div className="flex items-center gap-3 flex-shrink-0">
             <button onClick={refresh}
@@ -219,7 +256,7 @@ export default function JobsPage() {
 
         {error && <p className="text-cv-red text-sm font-mono mb-4">{error}</p>}
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+        <div className={clsx('grid grid-cols-2 gap-4 mb-6', kpis.length > 3 ? 'lg:grid-cols-4' : 'lg:grid-cols-3')}>
           {kpis.map(k => (
             <div key={k.label} className="glow-border bg-cv-card p-5">
               <p className="text-cv-sub text-sm mb-2">{k.label}</p>
@@ -240,7 +277,7 @@ export default function JobsPage() {
             ))}
             <div className="relative ml-auto w-full sm:w-72">
               <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-cv-sub" />
-              <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search file or job ID"
+              <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search file name or ID"
                 className="w-full pl-10 pr-3 py-2.5 rounded-xl border border-cv-border bg-cv-card text-sm text-cv-text placeholder:text-cv-sub focus:outline-none focus:border-cv-accent" />
             </div>
           </div>
@@ -268,14 +305,14 @@ export default function JobsPage() {
                   <tr><td colSpan={7} className="px-5 py-12 text-center text-cv-sub text-sm">
                     {all.length === 0
                       ? <>No videos yet. <Link href="/dashboard" className="text-cv-accent font-medium">Upload one</Link>.</>
-                      : 'No jobs match this filter.'}
+                      : 'No videos match this filter.'}
                   </td></tr>
                 )}
                 {rows.map(j => {
                   const b = bucket(j);
-                  const finished = j.status === 'done';
-                  const mall = j.mode === 'places';
-                  const pct = finished && j.viewers ? Math.round(((j.engaged + j.strong) / j.viewers) * 100) : 0;
+                  const people = rowPeople(j);
+                  const result = rowResult(j);
+                  const summary = rowSummary(j);
                   const d = new Date(j.created_at * 1000);
                   return (
                     <tr key={j.job_id} onClick={() => setSelected(j)}
@@ -287,10 +324,10 @@ export default function JobsPage() {
                             <Film size={15} className="text-cv-accent" />
                           </div>
                           <div className="min-w-0">
-                            <p className="font-medium truncate max-w-[230px]">{j.filename}</p>
-                            <p className="text-cv-sub text-xs font-mono">
-                              {j.job_id}
-                              {mall && <span className="ml-2 text-cv-accent">Mall places{finished && j.entered != null ? ` · ${j.entered} entered` : ''}</span>}
+                            <p className="font-medium truncate max-w-[260px]" title={j.filename}>{j.filename}</p>
+                            <p className="text-xs mt-0.5 truncate">
+                              <span className="font-medium text-cv-accent">{summary.type}</span>
+                              {summary.count && <span className="text-cv-text"> · {summary.count}</span>}
                             </p>
                           </div>
                         </div>
@@ -313,13 +350,15 @@ export default function JobsPage() {
                         )}
                       </td>
                       <td className="px-3 py-3.5 text-right">{j.duration_sec != null ? `${j.duration_sec.toFixed(0)}s` : '—'}</td>
-                      <td className="px-3 py-3.5 text-right">{finished && !mall ? j.viewers : '—'}</td>
+                      <td className="px-3 py-3.5 text-right">{people}</td>
                       <td className="px-3 py-3.5">
                         <div className="flex items-center justify-end gap-3">
-                          <div className="h-1.5 w-16 bg-cv-border rounded-full overflow-hidden">
-                            <div className="h-full bg-cv-accent" style={{ width: `${pct}%` }} />
-                          </div>
-                          <span className="font-semibold text-cv-accent w-5 text-right">{finished && !mall ? j.engaged + j.strong : '—'}</span>
+                          {result.bar != null && (
+                            <div className="h-1.5 w-16 bg-cv-border rounded-full overflow-hidden">
+                              <div className="h-full bg-cv-accent" style={{ width: `${result.bar}%` }} />
+                            </div>
+                          )}
+                          <span className={clsx('font-semibold text-right', result.bar != null ? 'text-cv-accent w-5' : 'text-cv-text')}>{result.text}</span>
                         </div>
                       </td>
                       <td className="px-3 py-2 text-right whitespace-nowrap cursor-default" onClick={e => e.stopPropagation()}>
@@ -341,7 +380,7 @@ export default function JobsPage() {
           </div>
 
           <div className="px-5 py-3.5 flex items-center justify-between text-sm text-cv-sub">
-            <span>Showing {rows.length} of {all.length} jobs</span>
+            <span>Showing {rows.length} of {all.length} videos</span>
             <span>Newest first</span>
           </div>
         </div>

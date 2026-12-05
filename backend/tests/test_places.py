@@ -41,6 +41,7 @@ def test_parse_places_accepts_a_valid_shop():
     assert out[0]["id"] == "S1" and out[0]["name"] == "Shop A"
     assert out[0]["door"] == [[0.5, 0.4], [0.5, 0.7]]
     assert len(out[0]["front"]) == 4
+    assert out[0]["interior"] == []
 
 
 def test_parse_places_front_area_is_optional_and_name_defaults():
@@ -59,6 +60,14 @@ def test_parse_places_front_area_is_optional_and_name_defaults():
     [place(inside=[0.5, 0.55])],                                 # on the door line
     [place(front=[[0.1, 0.1], [0.2, 0.2]])],                     # two points is not an area
     [place(front=[[0.1, 0.1], [0.2, 0.2], [0.3, 0.3]])],         # no area
+    [place(interior=[[0.55, 0.4], [0.9, 0.4]])],                 # two points is not an area
+    [place(interior=[[0.5, 0.5], [0.501, 0.5], [0.501, 0.501]])],  # too small
+    [place(interior=[[0.1, 0.1], [1.2, 0.1], [0.1, 0.4]])],      # outside the frame
+    [place(interior=[[0.1, 0.1], [True, 0.2], [0.2, 0.3]])],     # a boolean is not a number
+    [place(interior=[[0.1, 0.1], [0.4, 0.4], [0.1, 0.4], [0.4, 0.1]])],  # crosses itself
+    [place(interior=[[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.2]])],  # the closing corner is repeated
+    [place(interior=5)],
+    [place(interior=[[0.1 + i * 0.01, 0.2] for i in range(33)] + [[0.4, 0.8]])],  # too many points
     [place(front=5)],                                            # not a list
     [place(front=True)],
     [place(name=5)],                                             # not text
@@ -361,6 +370,32 @@ def test_ending_on_the_door_line_without_going_past_it_is_not_an_entry(shop):
     assert events(pts_from(path), shop) == []
 
 
+def test_an_unfinished_video_does_not_count_an_ending_that_has_not_happened(shop):
+    pts = pts_from(walk(380, 560, 550))
+    evs = events(pts, shop, last_fid=pts[-1][0])
+    assert evs[0]["reason"] == "end_of_video"
+    evs[0]["track_id"] = 7
+    tracks = {7: [(p[0],) for p in pts]}
+    assert places.events_while_running(evs, tracks, FPS, pts[-1][0]) == []
+    # the same list a second time is still empty: nothing is stored or counted twice
+    assert places.events_while_running(evs, tracks, FPS, pts[-1][0]) == []
+
+
+def test_a_confirmed_stay_is_reported_while_the_video_is_still_running(shop):
+    pts = pts_from(walk(380, 800, 550))
+    evs = events(pts, shop)
+    evs[0]["track_id"] = 7
+    tracks = {7: [(p[0],) for p in pts]}
+    assert [e["event"] for e in places.events_while_running(evs, tracks, FPS, pts[-1][0])] == ["enter"]
+
+
+def test_a_vanish_waits_until_the_person_has_actually_gone(shop):
+    gone = {"event": "enter", "reason": "vanish", "track_id": 7}
+    tracks = {7: [(0,), (10,)]}
+    assert places.events_while_running([gone], tracks, FPS, 10) == []          # still inside the gap
+    assert places.events_while_running([gone], tracks, FPS, 10 + places.VANISH_GAP_SEC * FPS) == [gone]
+
+
 def test_a_track_cut_by_the_end_of_the_video_is_a_low_confidence_entry(shop):
     pts = pts_from(walk(380, 560, 550))                 # still walking in when the video ends
     evs = events(pts, shop, last_fid=pts[-1][0])
@@ -393,6 +428,174 @@ def test_separate_short_pauses_do_not_add_up_to_a_stop(shop):
         path += [(330, 550)] * 15 + [(330 + 30 * i, 580) for i in range(1, 6)] + [(330, 550)]
     st = places.front_stats(pts_from(path), shop, FPS)
     assert 1.0 <= st["still_sec"] < 2.5
+
+
+# ── shop interior polygon ─────────────────────────────────────
+FLOOR = [[0.55, 0.40], [0.90, 0.40], [0.90, 0.70], [0.55, 0.70]]   # x = 550..900, inside the door at x = 500
+
+
+def test_parse_places_keeps_a_shop_floor_and_maps_it_to_the_frame():
+    poly = [[0.55, 0.40], [0.90, 0.40], [0.90, 0.70], [0.55, 0.70]]
+    out = places.parse_places([place(interior=poly)])
+    assert out[0]["interior"] == poly
+    assert places.parse_places([place(interior=None)])[0]["interior"] == []
+
+    bare = shop_with()
+    marked = shop_with(interior=poly)
+    for key in ("a", "b", "len", "sign", "inward", "region"):
+        assert marked[key] == bare[key]
+    assert marked["interior"] == [(550.0, 400.0), (900.0, 400.0), (900.0, 700.0), (550.0, 700.0)]
+
+
+def test_a_bowtie_shop_area_is_rejected():
+    bow = [[0.20, 0.20], [0.80, 0.55], [0.20, 0.80], [0.75, 0.25]]
+    assert places.polygon_area(bow) >= places.MIN_INTERIOR_AREA
+    with pytest.raises(ValueError, match="crosses itself"):
+        places.parse_places([place(interior=bow)])
+
+
+def test_standing_inside_the_polygon_without_a_crossing_is_not_an_entry():
+    s = shop_with(interior=FLOOR)
+    assert events(pts_from([(700, 550)] * 40), s) == []
+
+
+def test_crossing_in_and_staying_in_the_polygon_is_an_entry():
+    s = shop_with(interior=FLOOR)
+    path = [(400, 550)] * 3 + [(700, 550)] * 40
+    evs = events(pts_from(path), s)
+    assert kinds(evs) == ["enter"] and evs[0]["reason"] == "stay"
+
+
+def test_a_quick_visit_inside_the_polygon_is_a_peek():
+    s = shop_with(interior=FLOOR)
+    path = [(400, 550)] * 3 + [(700, 550)] * 5 + [(400, 550)] * 3
+    assert kinds(events(pts_from(path), s)) == ["peek"]
+
+
+def test_one_sample_inside_the_polygon_is_not_a_visit():
+    s = shop_with(interior=FLOOR)
+    path = [(400, 550)] * 3 + [(700, 550), (520, 550)] + [(400, 550)] * 3
+    assert events(pts_from(path), s) == []
+
+
+def test_crossing_the_door_without_entering_the_polygon_is_ignored():
+    s = shop_with(interior=FLOOR)
+    path = [(400, 550)] * 3 + [(520, 550)] * 40 + [(400, 550)] * 3   # past the door, short of the polygon
+    assert events(pts_from(path), s) == []
+
+
+def test_one_outside_sample_does_not_cancel_a_stay_in_the_polygon():
+    s = shop_with(interior=FLOOR)
+    path = [(400, 550)] * 4 + [(700, 550)] * 20 + [(520, 550)] + [(700, 550)] * 20
+    evs = events(pts_from(path), s)
+    assert kinds(evs) == ["enter"] and evs[0]["reason"] == "stay"
+
+
+def test_two_outside_samples_cut_a_stay_in_the_polygon():
+    s = shop_with(interior=FLOOR)
+    path = ([(400, 550)] * 4 + [(700, 550)] * 10 + [(520, 550)] * 2
+            + [(700, 550)] * 30 + [(400, 550)] * 4)
+    assert events(pts_from(path), s) == []
+
+
+def test_a_long_gap_inside_the_polygon_does_not_fill_the_stay():
+    s = shop_with(interior=FLOOR)
+    pts = [
+        (0, 400, 550, False, 100), (1, 400, 550, False, 100),
+        (2, 700, 550, False, 100), (22, 700, 550, False, 100),
+        (42, 400, 550, False, 100), (43, 400, 550, False, 100),
+    ]
+    assert events(pts, s) == []
+
+
+def test_an_entry_through_the_polygon_then_an_outward_crossing_is_an_exit():
+    s = shop_with(interior=FLOOR)
+    path = [(400, 550)] * 3 + [(700, 550)] * 40 + [(400, 550)] * 4
+    assert kinds(events(pts_from(path), s)) == ["enter", "exit"]
+
+
+def test_starting_inside_the_polygon_and_walking_out_is_not_an_exit():
+    path = [(700, 550)] * 4 + [(400, 550)] * 4
+    assert kinds(events(pts_from(path), shop_with())) == ["exit"]
+    assert events(pts_from(path), shop_with(interior=FLOOR)) == []
+
+
+def test_vanishing_in_the_door_zone_is_still_an_entry_when_a_polygon_is_set():
+    s = shop_with(interior=FLOOR)
+    path = [(400, 550)] * 3 + [(520, 550)] * 4          # ends past the door and short of the polygon
+    evs = events(pts_from(path), s, last_fid=1000)
+    assert kinds(evs) == ["enter"] and evs[0]["reason"] == "vanish"
+
+
+def test_vanishing_inside_the_polygon_after_a_crossing_is_an_entry():
+    wide = [[0.55, 0.40], [0.99, 0.40], [0.99, 0.70], [0.55, 0.70]]
+    s = shop_with(interior=wide)
+    path = [(400, 550)] * 3 + [(970, 550)] * 3          # past the door-depth area, inside the polygon
+    evs = events(pts_from(path), s, last_fid=1000)
+    assert kinds(evs) == ["enter"] and evs[0]["reason"] == "vanish"
+
+
+def _inward(pts, shop):
+    crossing = next(c for c in places.door_crossings(pts, shop) if c["dir"] == "in")
+    return places._heading(pts, crossing["i0"], crossing["i1"], shop["inward"])
+
+
+def test_a_sideways_crossing_that_stays_in_the_polygon_is_an_entry():
+    # down the doorway, barely toward the pin, then standing on the shop floor
+    along = [(470 + 50 * i / 20, 420 + 260 * i / 20) for i in range(21)]
+    pause = [(520, 680)] * 6
+    floor = [(700, 550)] * 40
+    pts = pts_from(along + pause + floor)
+    marked = shop_with(interior=FLOOR)
+    assert _inward(pts, marked) < places.ENTRY_COS
+    evs = events(pts, marked)
+    assert kinds(evs) == ["enter"] and evs[0]["reason"] == "stay"
+    assert evs[0]["inside_s"] >= 2.5 and evs[0]["left_s"] is not None
+    assert events(pts, shop_with()) == []
+
+
+def test_a_sideways_crossing_that_only_clips_the_polygon_is_not_an_entry():
+    along = [(470 + 50 * i / 20, 420 + 260 * i / 20) for i in range(21)]
+    pts = pts_from(along + [(520, 680)] * 4 + [(700, 550)] + [(400, 550)] * 4)
+    assert events(pts, shop_with(interior=FLOOR)) == []
+
+
+def test_a_low_direction_return_before_the_stay_is_a_peek():
+    along = [(470 + 50 * i / 20, 420 + 260 * i / 20) for i in range(21)]
+    path = along + [(520, 680)] * 6 + [(700, 550)] * 3 + [(400, 550)] * 4
+    pts = pts_from(path)
+    marked = shop_with(interior=FLOOR)
+    assert _inward(pts, marked) < places.ENTRY_COS
+    evs = events(pts, marked)
+    assert kinds(evs) == ["peek"] and evs[0]["reason"] == "back out"
+
+
+def test_leaving_the_polygon_before_a_confirmed_stay_is_a_short_visit():
+    path = [(400, 550)] * 3 + [(700, 550)] * 20 + [(520, 550)] * 8
+    evs = events(pts_from(path), shop_with(interior=FLOOR))
+    assert kinds(evs) == ["short"] and evs[0]["reason"] == "left polygon"
+    assert 1.0 <= evs[0]["duration_s"] < 2.5
+    assert evs[0]["left_s"] != evs[0]["time_s"]
+
+
+def test_leaving_the_polygon_does_not_move_or_invent_a_doorway_exit():
+    path = [(400, 550)] * 3 + [(700, 550)] * 40 + [(520, 550)] * 30 + [(400, 550)] * 4
+    pts = pts_from(path)
+    marked = shop_with(interior=FLOOR)
+    evs = events(pts, marked)
+    assert kinds(evs) == ["enter", "exit"]
+    enter, out = evs
+    assert enter["left_s"] < out["time_s"]
+    assert enter["inside_s"] < out["time_s"] - enter["time_s"]
+    door_out = next(c for c in places.door_crossings(pts, marked) if c["dir"] == "out")
+    assert out["time_s"] == pytest.approx(door_out["fid"] / FPS, abs=0.02)
+
+
+def test_a_shop_without_a_polygon_has_no_floor_departure(shop):
+    path = [(x, 550) for x in range(380, 801, 20)] + [(800, 550)] * 20 + [(x, 550) for x in range(780, 379, -20)]
+    evs = events(pts_from(path), shop)
+    assert kinds(evs) == ["enter", "exit"]
+    assert "left_s" not in evs[0] and "inside_s" not in evs[0]
 
 
 def test_front_stats_is_none_without_a_front_area():

@@ -1,48 +1,45 @@
 'use client';
 
-import { useState } from 'react';
-import { Download, FileText, Layers, Route, SlidersHorizontal, Store, Users } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowRight, SlidersHorizontal, Store, Users } from 'lucide-react';
 import clsx from 'clsx';
 import { PlaceAdjust } from '@/components/PlaceAdjust';
-import type { AnalysisResult, Overlap, PlaceEventKind, PlaceRow, PlacesResult, Visitor, VisitorLink } from '@/lib/api';
-
-const EVENT_LABEL: Record<PlaceEventKind, string> = {
-  enter: 'Entered',
-  exit:  'Exited',
-  peek:  'Peeked in',
-  stop:  'Stopped in front',
-};
-const EVENT_BADGE: Record<PlaceEventKind, string> = {
-  enter: 'bg-cv-green/15 text-cv-green',
-  exit:  'bg-cv-amber/15 text-cv-amber',
-  peek:  'bg-cv-border text-cv-sub',
-  stop:  'bg-cv-cyan/15 text-cv-cyan',
-};
-const REASON: Record<string, string> = {
-  stay:         'stayed inside',
-  vanish:       'went out of view',
-  end_of_video: 'video ended first',
-  'back out':   'came straight back out',
-};
+import { SHOP_COLORS } from '@/components/PlaceMarks';
+import type { AnalysisResult, PlaceEvent, PlaceRow, PlacesResult, Visitor, VisitorLink } from '@/lib/api';
+import { layoutSankey, movementOf, type Flow, type SankeyLayout, type VisitorPath } from '@/lib/movement';
 
 /* A person is V001 when the video was analysed with visitor ids, and #1 on jobs from before them. */
 const nameOf = (result: PlacesResult) => {
   const known = new Map((result.visitors ?? []).map(v => [v.id, v]));
   return (id: number) => known.get(id)?.label ?? `#${id}`;
 };
-const ids = (result: PlacesResult, v: number[]) => v.map(nameOf(result)).join(' ');
 
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
-/* One card per shop. */
-export function ShopCards({ rows }: { rows: PlaceRow[] }) {
+/* People still inside: a confirmed entry with no later confirmed exit. Peeks and short visits are not entries. */
+function insideNow(events: PlaceEvent[]): Record<string, number> {
+  const open = new Map<string, Set<number>>();
+  for (const e of [...events].sort((a, b) => a.time_s - b.time_s || a.person_id - b.person_id)) {
+    if (e.event !== 'enter' && e.event !== 'exit') continue;
+    const who = open.get(e.place) ?? new Set<number>();
+    if (e.event === 'enter') who.add(e.person_id);
+    else who.delete(e.person_id);
+    open.set(e.place, who);
+  }
+  return Object.fromEntries([...open].map(([shop, who]) => [shop, who.size]));
+}
+
+/* One card per shop. `inside` is set on the live screen, where someone can still be in a shop. */
+export function ShopCards({ rows, inside }: { rows: PlaceRow[]; inside?: Record<string, number> }) {
   return (
     <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
       {rows.map(r => {
         const lines: [string, string | number][] = [
           ['Entries', r.reentries ? `${r.entries} (${r.reentries} came back)` : r.entries],
           ['Exits seen', r.exits],
+          ...(inside ? [['Inside now', inside[r.name] ?? 0] as [string, number]] : []),
           ['Peeked in, not counted', r.peeks],
+          ['Short visit, not counted', r.shorts ?? 0],
           ['Stopped in front', r.stopped ?? 'no front area'],
           ['Passed by', r.passed ?? 'no front area'],
           ['Average time inside', r.avg_inside_s != null ? `${r.avg_inside_s}s` : 'not seen'],
@@ -70,32 +67,149 @@ export function ShopCards({ rows }: { rows: PlaceRow[] }) {
   );
 }
 
-function SummaryText({ result, stats }: { result: PlacesResult; stats?: AnalysisResult['stats'] }) {
-  const rows = result.metrics.places;
-  const entered = result.metrics.overlap_entered.people;
-  const dur = stats?.duration_sec ?? 0;
-  const guessed = Math.round((stats?.estimated_feet ?? 0) * 100);
+const shopColor = (name: string, order: string[]) => {
+  const at = order.indexOf(name);
+  return SHOP_COLORS[(at < 0 ? 0 : at) % SHOP_COLORS.length];
+};
+
+const textOn = (hex: string) => {
+  const n = Number.parseInt(hex.slice(1), 16);
+  const y = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+  return y > 0.62 ? '#1B1D2A' : '#FFFFFF';
+};
+
+const clipName = (name: string, width: number) => {
+  const max = Math.max(8, Math.floor((width - 16) / 7));
+  return name.length > max ? `${name.slice(0, max - 1)}…` : name;
+};
+
+/* The diagram is drawn again from the latest snapshot. Nothing is added onto the previous one. */
+function SankeyDiagram({ flows, order }: { flows: Flow[]; order: string[] }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const apply = () => {
+      const next = Math.round(el.clientWidth);
+      setWidth(current => (Math.abs(current - next) > 1 ? next : current));
+    };
+    apply();
+    const watcher = new ResizeObserver(apply);
+    watcher.observe(el);
+    return () => watcher.disconnect();
+  }, []);
+  const layout: SankeyLayout | null = width > 0 ? layoutSankey(flows, order, width) : null;
+  const summary = flows.map(flow => `${flow.from} to ${flow.to}, ${flow.count}`).join('. ');
   return (
-    <div className="glow-border bg-cv-card rounded-2xl p-5">
-      <p className="text-cv-sub text-xs font-mono mb-2">SUMMARY</p>
-      <p className="text-cv-text text-sm leading-relaxed">
-        {entered === 0
-          ? `No one was seen going into ${rows.length === 1 ? 'the shop' : 'any of the shops'} in ${dur.toFixed(0)}s of footage.`
-          : `${entered} ${entered === 1 ? 'person' : 'people'} went into ${rows.filter(r => r.entered).length} of ${rows.length} ` +
-            `${rows.length === 1 ? 'shop' : 'shops'} in ${dur.toFixed(0)}s of footage: ` +
-            rows.map(r => `${r.name} ${r.entered}`).join(', ') + '.'}
-      </p>
-      <p className="text-cv-sub text-xs mt-3 leading-relaxed">
-        Only the feet are checked against the marked door lines. Someone counts as having entered when their feet cross the line inward
-        and they stay inside for {stats?.stay_sec ?? 2.5}s or go out of view; stepping in and straight back out is shown as a peek and is not counted.
-        {result.visitors?.length
-          ? `A person the tracker loses and finds again, or swaps with someone they walked past, is followed from shirt and trousers colour,
-             where they were heading and how long they were out of sight, and given one visitor number (V001) for the whole video. A match is
-             only used when it is clear; when two answers are close the person is kept apart and marked uncertain, so people dressed alike are
-             not merged but one person may be counted twice.`
-          : 'A person who is lost and picked up again is matched to the same ID from clothing colour, so people dressed alike may occasionally be merged or one person split.'}
-        {guessed > 0 && ` About ${guessed}% of positions had hidden feet, which were worked out from the head; events that rely on them show a lower confidence.`}
-      </p>
+    <div ref={ref} className="px-4 pt-4 pb-2">
+      <div className="flex justify-between text-[11px] font-medium text-cv-sub px-0.5 mb-1">
+        <span>From</span>
+        <span>Went to</span>
+      </div>
+      {layout && (
+        <svg viewBox={`0 0 ${layout.width} ${layout.height}`} width="100%" role="img"
+          aria-label={`Shop movement. ${summary}`} className="block overflow-visible">
+          {layout.links.map(link => {
+            const color = shopColor(link.from, order);
+            const pillW = Math.max(28, link.label.length * 6.4 + 14);
+            return (
+              <g key={`${link.from}->${link.to}`}>
+                <path d={link.d} fill={color} fillOpacity={0.38}>
+                  <title>{`${link.from} → ${link.to}: ${link.count} ${link.count === 1 ? 'visitor' : 'visitors'}`}</title>
+                </path>
+                <g>
+                  <rect x={link.labelX} y={link.labelY - 9} width={pillW} height={18} rx={9} fill="#FFFFFF" stroke="#E2E4EE" />
+                  <text x={link.labelX + pillW / 2} y={link.labelY + 4} textAnchor="middle" fontSize={11} fill="#1B1D2A" fontFamily="ui-monospace, monospace">
+                    {link.label}
+                  </text>
+                </g>
+              </g>
+            );
+          })}
+          {layout.nodes.map(node => {
+            const color = shopColor(node.name, order);
+            return (
+              <g key={`${node.side}:${node.name}`}>
+                <title>{node.name}</title>
+                <rect x={node.x} y={node.y} width={node.w} height={node.h} rx={10} fill={color} />
+                <text x={node.x + node.w / 2} y={node.y + node.h / 2} textAnchor="middle" dominantBaseline="middle"
+                  fontSize={12} fontWeight={600} fill={textOn(color)}>
+                  {clipName(node.name, node.w)}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      )}
+      <p className="text-cv-sub text-[11px] mt-2">Thicker lines mean more visitors. Each line is the next shop they entered.</p>
+    </div>
+  );
+}
+
+const JOURNEYS_SHOWN = 6;
+
+function JourneyList({ paths, order, name }: { paths: VisitorPath[]; order: string[]; name: (id: number) => string }) {
+  const [open, setOpen] = useState(false);
+  const shown = open ? paths : paths.slice(0, JOURNEYS_SHOWN);
+  return (
+    <div className="border-t border-cv-border px-4 py-4">
+      <div className="flex items-center gap-2 mb-3">
+        <span className="font-semibold text-cv-text text-sm">Individual Visitor Journeys</span>
+        <span className="ml-auto text-cv-sub text-xs font-mono">{paths.length}</span>
+      </div>
+      <ul className="space-y-2">
+        {shown.map(path => (
+          <li key={path.id} className="flex items-start gap-3 rounded-xl bg-cv-surface border border-cv-border px-3 py-2.5">
+            <span className="font-mono text-sm font-bold text-cv-text w-12 shrink-0 pt-0.5">{name(path.id)}</span>
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              {path.places.map((place, index) => {
+                const color = shopColor(place, order);
+                return (
+                  <span key={`${path.id}-${index}`} className="flex items-center gap-1.5">
+                    {index > 0 && <ArrowRight size={13} className="text-cv-sub shrink-0" aria-hidden />}
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-white border border-cv-border">
+                      <span className="w-2 h-2 rounded-full shrink-0" style={{ background: color }} aria-hidden />
+                      {place}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+          </li>
+        ))}
+      </ul>
+      {paths.length > JOURNEYS_SHOWN && (
+        <button type="button" onClick={() => setOpen(value => !value)}
+          className="mt-3 text-sm font-medium text-cv-accent hover:text-cv-accentL">
+          {open ? 'Show fewer' : `Show all ${paths.length}`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function MovementSection({ result }: { result: PlacesResult }) {
+  const order = result.metrics.places.map(place => place.name);
+  const { flows, paths } = movementOf(result.metrics.journeys);
+  const name = nameOf(result);
+  return (
+    <div className="glow-border bg-cv-card rounded-2xl overflow-hidden">
+      <div className="px-5 py-3 border-b border-cv-border">
+        <span className="font-semibold text-cv-text text-sm">Shop-to-shop movement</span>
+      </div>
+      {paths.length === 0 ? (
+        <p className="px-5 py-6 text-center text-cv-sub text-sm">No shop visits yet.</p>
+      ) : (
+        <>
+          {flows.length === 0 ? (
+            <p className="px-5 py-6 text-center text-cv-sub text-sm">No one has gone from one shop to another yet.</p>
+          ) : (
+            <SankeyDiagram flows={flows} order={order} />
+          )}
+          <JourneyList paths={paths} order={order} name={name} />
+        </>
+      )}
     </div>
   );
 }
@@ -156,205 +270,39 @@ function VisitorsCard({ visitors }: { visitors: Visitor[] }) {
           {visitors.length} {visitors.length === 1 ? 'person' : 'people'}{doubtful > 0 && ` · ${doubtful} uncertain`}
         </span>
       </div>
-      <div className="p-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-96 overflow-y-auto">
-        {visitors.map(v => <VisitorCard key={v.id} v={v} />)}
-      </div>
-    </div>
-  );
-}
-
-function OverlapCard({ result }: { result: PlacesResult }) {
-  const [basis, setBasis] = useState<'entered' | 'interested'>('entered');
-  const names = result.metrics.places.map(p => p.name);
-  const ov: Overlap = basis === 'entered' ? result.metrics.overlap_entered : result.metrics.overlap_interested;
-  const pill = (b: typeof basis, text: string) => (
-    <button key={b} onClick={() => setBasis(b)}
-      className={clsx('px-3.5 py-1.5 rounded-full text-xs font-medium border transition-colors',
-        basis === b ? 'bg-cv-accent text-white border-cv-accent' : 'bg-cv-card text-cv-text border-cv-border hover:border-cv-accent/40')}>
-      {text}
-    </button>
-  );
-  return (
-    <div className="glow-border bg-cv-card rounded-2xl overflow-hidden">
-      <div className="px-5 py-3 border-b border-cv-border flex items-center gap-2 flex-wrap">
-        <Layers size={15} className="text-cv-accent" />
-        <span className="font-semibold text-cv-text text-sm">Who visited which shops</span>
-        <div className="ml-auto flex gap-2">
-          {pill('entered', 'Entered')}
-          {pill('interested', 'Entered or stopped in front')}
-        </div>
-      </div>
-      <table className="w-full text-sm">
-        <thead className="bg-cv-card text-cv-sub text-xs font-mono">
-          <tr className="border-b border-cv-border">
-            <th className="text-left px-5 py-2 font-normal">Shops</th>
-            <th className="text-right px-3 py-2 font-normal">People</th>
-            <th className="text-left px-5 py-2 font-normal">Who</th>
-          </tr>
-        </thead>
-        <tbody>
-          {ov.combinations.map(c => (
-            <tr key={c.places.join('|')} className="border-b border-cv-border/50 text-cv-text">
-              <td className="px-5 py-2">{c.places.length === 1 ? `Only ${c.places[0]}` : c.places.join(' + ')}</td>
-              <td className="px-3 py-2 text-right font-mono font-bold">{c.count}</td>
-              <td className="px-5 py-2 font-mono text-xs text-cv-sub">{ids(result, c.person_ids)}</td>
-            </tr>
-          ))}
-          {ov.combinations.length === 0 && (
-            <tr><td colSpan={3} className="px-5 py-6 text-center text-cv-sub text-xs font-mono">Nobody yet</td></tr>
-          )}
-        </tbody>
-      </table>
-
-      {names.length > 1 && (
-        <div className="px-5 py-4 border-t border-cv-border overflow-x-auto">
-          <p className="text-cv-sub text-xs font-mono mb-2">IN THE ROW SHOP BUT NOT IN THE COLUMN SHOP</p>
-          <table className="text-sm">
-            <thead>
-              <tr>
-                <th className="pr-4" />
-                {names.map(n => <th key={n} className="px-3 py-1 text-cv-sub text-xs font-mono font-normal text-right">{n}</th>)}
-              </tr>
-            </thead>
-            <tbody>
-              {names.map(a => (
-                <tr key={a}>
-                  <td className="pr-4 py-1 text-cv-text">{a}</td>
-                  {names.map(b => (
-                    <td key={b} className="px-3 py-1 text-right font-mono text-cv-text">{a === b ? '—' : ov.a_not_b[a]?.[b] ?? 0}</td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
+      {visitors.length === 0 ? (
+        <p className="px-5 py-6 text-center text-cv-sub text-sm">No visitors yet.</p>
+      ) : (
+        <div className="p-4 grid sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-96 overflow-y-auto">
+          {visitors.map(v => <VisitorCard key={v.id} v={v} />)}
         </div>
       )}
     </div>
   );
 }
 
-function JourneysCard({ result }: { result: PlacesResult }) {
-  const names = result.metrics.places.map(p => p.name);
-  const { journeys, transitions } = result.metrics;
+/* Shop cards, movement and visitors. The live screen and the finished result share this order. */
+function PlaceBody({ result, inside }: { result: PlacesResult; inside?: Record<string, number> }) {
   return (
-    <div className="glow-border bg-cv-card rounded-2xl overflow-hidden">
-      <div className="px-5 py-3 border-b border-cv-border flex items-center gap-2">
-        <Route size={15} className="text-cv-cyan" />
-        <span className="font-semibold text-cv-text text-sm">Order of visits</span>
-        <span className="text-cv-sub text-xs font-mono ml-auto">shops people went into, in order</span>
-      </div>
-      <table className="w-full text-sm">
-        <thead className="text-cv-sub text-xs font-mono">
-          <tr className="border-b border-cv-border">
-            <th className="text-left px-5 py-2 font-normal">Journey</th>
-            <th className="text-right px-3 py-2 font-normal">People</th>
-            <th className="text-left px-5 py-2 font-normal">Who</th>
-          </tr>
-        </thead>
-        <tbody>
-          {journeys.map(j => (
-            <tr key={j.places.join('>')} className="border-b border-cv-border/50 text-cv-text">
-              <td className="px-5 py-2">{j.places.join(' → ')}</td>
-              <td className="px-3 py-2 text-right font-mono font-bold">{j.count}</td>
-              <td className="px-5 py-2 font-mono text-xs text-cv-sub">{ids(result, j.person_ids)}</td>
-            </tr>
-          ))}
-          {journeys.length === 0 && (
-            <tr><td colSpan={3} className="px-5 py-6 text-center text-cv-sub text-xs font-mono">Nobody went into a shop</td></tr>
-          )}
-        </tbody>
-      </table>
-
-      {names.length > 1 && (
-        <div className="px-5 py-4 border-t border-cv-border overflow-x-auto">
-          <p className="text-cv-sub text-xs font-mono mb-2">WENT STRAIGHT FROM THE ROW SHOP TO THE COLUMN SHOP</p>
-          <table className="text-sm">
-            <thead>
-              <tr>
-                <th className="pr-4" />
-                {names.map(n => <th key={n} className="px-3 py-1 text-cv-sub text-xs font-mono font-normal text-right">{n}</th>)}
-              </tr>
-            </thead>
-            <tbody>
-              {names.map(a => (
-                <tr key={a}>
-                  <td className="pr-4 py-1 text-cv-text">{a}</td>
-                  {names.map(b => (
-                    <td key={b} className="px-3 py-1 text-right font-mono text-cv-text">{a === b ? '—' : transitions[a]?.[b] ?? 0}</td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
+    <>
+      <ShopCards rows={result.metrics.places} inside={inside} />
+      <MovementSection result={result} />
+      <VisitorsCard visitors={result.visitors ?? []} />
+    </>
   );
 }
 
-function EventsCard({ result, eventsUrl }: { result: PlacesResult; eventsUrl?: string }) {
-  const name = nameOf(result);
-  const uncertain = new Set((result.visitors ?? []).filter(v => v.uncertain).map(v => v.id));
+/* Confirmed results while the video is still being read. The snapshot replaces the previous one. */
+export function LivePlacesBoard({ live }: { live: PlacesResult }) {
   return (
-    <div className="glow-border bg-cv-card rounded-2xl overflow-hidden">
-      <div className="px-5 py-3 border-b border-cv-border flex items-center gap-2">
-        <FileText size={15} className="text-cv-cyan" />
-        <span className="font-semibold text-cv-text text-sm">Events</span>
-        {eventsUrl && (
-          <a href={eventsUrl} download
-            className="ml-auto flex items-center gap-1.5 text-cv-accent hover:text-cv-accentL text-xs font-mono transition-colors">
-            <Download size={12} /> place_events.csv
-          </a>
-        )}
-      </div>
-      <div className="max-h-96 overflow-y-auto">
-        <table className="w-full text-sm">
-          <thead className="sticky top-0 bg-cv-card text-cv-sub text-xs font-mono">
-            <tr className="border-b border-cv-border">
-              <th className="text-right px-5 py-2 font-normal">Time</th>
-              <th className="text-left px-3 py-2 font-normal">Person</th>
-              <th className="text-left px-3 py-2 font-normal">Event</th>
-              <th className="text-left px-3 py-2 font-normal">Shop</th>
-              <th className="text-right px-3 py-2 font-normal">Confidence</th>
-              <th className="text-left px-5 py-2 font-normal">Note</th>
-            </tr>
-          </thead>
-          <tbody>
-            {result.events.map((e, i) => (
-              <tr key={i} className="border-b border-cv-border/50 text-cv-text">
-                <td className="px-5 py-2 text-right font-mono">{e.time_s.toFixed(1)}s</td>
-                <td className="px-3 py-2 font-mono whitespace-nowrap">
-                  {name(e.person_id)}
-                  {uncertain.has(e.person_id) && (
-                    <span title="This may be the same person as another visitor"
-                      className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-cv-amber/15 text-cv-amber">uncertain</span>
-                  )}
-                </td>
-                <td className="px-3 py-2">
-                  <span className={clsx('text-[11px] font-mono px-2 py-0.5 rounded whitespace-nowrap', EVENT_BADGE[e.event])}>
-                    {EVENT_LABEL[e.event]}
-                  </span>
-                </td>
-                <td className="px-3 py-2">{e.place}</td>
-                <td className={clsx('px-3 py-2 text-right font-mono', e.confidence < 0.7 && 'text-cv-amber')}>{e.confidence.toFixed(2)}</td>
-                <td className="px-5 py-2 text-cv-sub text-xs">
-                  {e.event === 'stop' && e.duration_s != null ? `stood still ${e.duration_s}s` : (REASON[e.reason] ?? '')}
-                  {e.feet_estimated && ' · feet estimated'}
-                </td>
-              </tr>
-            ))}
-            {result.events.length === 0 && (
-              <tr><td colSpan={6} className="px-5 py-6 text-center text-cv-sub text-xs font-mono">No events recorded</td></tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+    <div className="space-y-4">
+      <PlaceBody result={live} inside={insideNow(live.events)} />
     </div>
   );
 }
 
 /* Everything a mall-places job produced. */
-export function PlaceResults({ result, stats, eventsUrl, jobId, canAdjust, onChanged }: {
+export function PlaceResults({ result, jobId, canAdjust, onChanged }: {
   result: PlacesResult;
   stats?: AnalysisResult['stats'];
   eventsUrl?: string;
@@ -374,12 +322,7 @@ export function PlaceResults({ result, stats, eventsUrl, jobId, canAdjust, onCha
           <div className="ml-auto"><PlaceAdjust jobId={jobId} places={result.places} onDone={onChanged} /></div>
         </div>
       )}
-      <ShopCards rows={result.metrics.places} />
-      <SummaryText result={result} stats={stats} />
-      {!!result.visitors?.length && <VisitorsCard visitors={result.visitors} />}
-      {result.metrics.places.length > 1 && <OverlapCard result={result} />}
-      {result.metrics.places.length > 1 && <JourneysCard result={result} />}
-      <EventsCard result={result} eventsUrl={eventsUrl} />
+      <PlaceBody result={result} />
     </div>
   );
 }
