@@ -10,7 +10,7 @@ import {
 import { uploadVideo, streamJobUpdates, checkBackendHealth, type AnalysisMode, type AnalysisResult, type Place } from '@/lib/api';
 import { SummaryCards, UploadedVideo, ViewersTable } from '@/components/EngagementResults';
 import { MatchedLeads } from '@/components/MatchedLeads';
-import { PlaceMarker, draftsReady, newDraft, toPlaces, type PlaceDraft } from '@/components/PlaceMarker';
+import { PlaceMarker, SHOW_FRONT, draftsReady, newDraft, toPlaces, type PlaceDraft } from '@/components/PlaceMarker';
 import { AnnotatedVideo, MallResultVideos } from '@/components/AnnotatedVideo';
 import { PlaceMarks } from '@/components/PlaceMarks';
 import { fitRect } from '@/lib/fit';
@@ -182,14 +182,16 @@ function PlaceSettingsPanel({ config, onChange }: {
     <div className="glow-border bg-cv-card p-6 space-y-6">
       <div className="flex items-center gap-2.5">
         <Sliders size={16} className="text-cv-accent" />
-        <span className="font-semibold text-cv-text text-lg">Mall settings</span>
+        <span className="font-semibold text-cv-text text-lg">Analysis settings</span>
       </div>
       <SettingSlider label="Inside to count as entered" unit="s" min={0.5} max={10} step={0.5} value={config.stay_sec}
         hint="Stepping in and straight back out sooner than this is a peek, not an entry. Going out of view inside also counts."
         onChange={v => onChange('stay_sec', v)} />
-      <SettingSlider label="Standing in front to count as stopped" unit="s" min={1} max={30} step={0.5} value={config.stop_sec}
-        hint="Time standing nearly still in the front area. Needs a front area marked for the shop."
-        onChange={v => onChange('stop_sec', v)} />
+      {SHOW_FRONT && (
+        <SettingSlider label="Standing in front to count as stopped" unit="s" min={1} max={30} step={0.5} value={config.stop_sec}
+          hint="Time standing nearly still in the front area. Needs a front area marked for the shop."
+          onChange={v => onChange('stop_sec', v)} />
+      )}
       <p className="text-cv-sub text-xs leading-relaxed">
         People are detected and tracked automatically. Only their feet are checked against the marks you draw.
       </p>
@@ -337,7 +339,7 @@ const PLACES_TIPS = [
   'Use a fixed camera, high up, that sees the floor and every shop door; a moving camera breaks the marks',
   'Draw the door line on the floor where the shop meets the walkway, not on the shop window',
   'Click inside the shop to say which side is in; check the IN arrow points into the shop',
-  'Mark a front area too, to count people who stop at a shop without going in',
+  // 'Mark a front area too, to count people who stop at a shop without going in',   (Front button hidden for now)
   'Mall videos take longer to analyse than stand videos: people are small and the whole frame is searched',
   'Every analysis is saved on the History page',
 ];
@@ -362,6 +364,8 @@ function TipsAccordion({ tips }: { tips: string[] }) {
 }
 
 /* ── Live preview frame ───────────────────────────────────── */
+const SHOW_PAUSE = false;   // the Pause / Play button on the live preview is hidden for now; true shows it again
+
 function LivePreview({ result, marks }: { result: AnalysisResult; marks?: Place[] }) {
   const fd = result.frame_data;
   const places = result.mode === 'places';
@@ -473,12 +477,14 @@ function LivePreview({ result, marks }: { result: AnalysisResult; marks?: Place[
                 <span className="text-white font-mono text-[11px]">{clock}{length ? ` / ${length}` : ''}</span>
               </div>
             )}
-            <button type="button" onClick={() => setPaused(p => !p)}
-              className="bg-black/75 backdrop-blur-sm text-white rounded-lg px-2.5 py-1.5 flex items-center gap-1.5 text-[11px] font-mono"
-              aria-pressed={paused}>
-              {paused ? <Play size={12} /> : <Pause size={12} />}
-              {paused ? 'Play' : 'Pause'}
-            </button>
+            {SHOW_PAUSE && (
+              <button type="button" onClick={() => setPaused(p => !p)}
+                className="bg-black/75 backdrop-blur-sm text-white rounded-lg px-2.5 py-1.5 flex items-center gap-1.5 text-[11px] font-mono"
+                aria-pressed={paused}>
+                {paused ? <Play size={12} /> : <Pause size={12} />}
+                {paused ? 'Play' : 'Pause'}
+              </button>
+            )}
           </div>
         </div>
       ) : (
@@ -539,7 +545,7 @@ function PlaceSettingsUsed({ staySec, stopSec }: { staySec: number; stopSec: num
       <p className="text-xs font-mono text-cv-sub tracking-wider">SETTINGS USED</p>
       {[
         ['Entered after', staySec],
-        ['Stopped after', stopSec],
+        ...(SHOW_FRONT ? [['Stopped after', stopSec]] : []),
       ].map(([label, v]) => (
         <div key={label} className="flex items-center justify-between text-sm text-cv-sub">
           {label}
@@ -701,7 +707,7 @@ export default function DashboardPage() {
             <h1 className="font-display text-4xl text-cv-text mb-2">
               {state === 'done' ? 'Analysis complete' :
                state === 'processing' ? 'Processing...' :
-               places ? 'Mall place analysis' : 'Visitor attention analysis'}
+               places ? 'Engagement Analysis' : 'Visitor attention analysis'}
             </h1>
             <p className="text-cv-sub max-w-2xl">
               {state === 'idle'       && (file

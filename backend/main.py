@@ -24,7 +24,7 @@ import tempfile
 import time
 import uuid
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional
 
 import cv2
@@ -97,6 +97,10 @@ def _load_jobs():
     for meta in OUTPUT_BASE.glob("*/job.json"):
         try:
             data = json.loads(meta.read_text(encoding="utf-8"))
+            # Paths are stored absolute; rebase them so a copied/moved data folder still works
+            data["job_dir"] = str(meta.parent)
+            if data.get("video_path"):
+                data["video_path"] = str(meta.parent / PureWindowsPath(data["video_path"]).name)
             if data.get("status") not in ("done", "error"):
                 data["status"], data["error"] = "error", "Interrupted by a server restart"
             jobs.create(meta.parent.name, data)

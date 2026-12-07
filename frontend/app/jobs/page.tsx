@@ -13,6 +13,7 @@ import { EngagementResults } from '@/components/EngagementResults';
 import { LivePlacesBoard, PlaceResults } from '@/components/PlaceResults';
 import { AnnotatedVideo, MallResultVideos } from '@/components/AnnotatedVideo';
 import { AppShell } from '@/components/AppShell';
+import { SHOW_FRONT } from '@/components/PlaceMarker';
 
 const BACKEND = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000';
 
@@ -152,7 +153,7 @@ function JobDrawer({ job, onClose, onChanged }: { job: JobSummary; onClose: () =
               <div className="glow-border bg-cv-card rounded-2xl p-4 flex items-center gap-6 flex-wrap text-sm text-cv-sub">
                 <span className="text-xs font-mono">SETTINGS USED</span>
                 <span>Entered after <span className="font-mono text-cv-text">{detail.stats?.stay_sec ?? 2.5} s</span></span>
-                <span>Stopped after <span className="font-mono text-cv-text">{detail.stats?.stop_sec ?? 3} s</span></span>
+                {SHOW_FRONT && <span>Stopped after <span className="font-mono text-cv-text">{detail.stats?.stop_sec ?? 3} s</span></span>}
               </div>
               <MallResultVideos result={detail} jobId={job.job_id} filename={job.filename} />
               <PlaceResults result={detail.places_result} stats={detail.stats} eventsUrl={detail.events_url}

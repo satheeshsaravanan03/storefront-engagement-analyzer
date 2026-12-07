@@ -24,12 +24,12 @@ const mono = DM_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'Storefront Engagement Analyzer',
+  title: 'Engagement Analysis',
   description:
     'Upload a prerecorded storefront video and measure how long people stay in front of the shop, with configurable engagement thresholds.',
   keywords: ['storefront analytics', 'dwell time', 'visitor engagement', 'retail AI', 'YOLOv8'],
   openGraph: {
-    title: 'Storefront Engagement Analyzer',
+    title: 'Engagement Analysis',
     description: 'Dwell-time based potential engagement analysis for retail storefronts.',
     type: 'website',
   },

@@ -111,6 +111,10 @@ export const toDrafts = (places: Place[]): PlaceDraft[] => places.map(p => ({
 
 type Tool = 'door' | 'inside' | 'front' | 'area' | null;
 
+// The optional Front area is hidden for now: its button, the Stopped in front / Passed by values and the stop
+// slider. true shows them all again.
+export const SHOW_FRONT = false;
+
 /* The step a shop is waiting for, so the editor can carry on where the user left off. */
 const nextStep = (d?: PlaceDraft): Tool => (!d || d.door.length < 2 ? 'door' : d.inside ? null : 'inside');
 
@@ -259,7 +263,7 @@ export function PlaceMarker({ source, drafts, onChange }: {
       if (door.length === 2) setTool('inside');
     } else if (tool === 'inside') {
       commit(edit(active, x => ({ ...x, inside: p })));
-      setTool(null);
+      setTool((d.interior ?? []).length >= 3 ? null : 'area');   // next: outline the shop area, unless it has one
     } else if (tool === 'front' && d.front.length < MAX_FRONT_POINTS) {
       commit(edit(active, x => ({ ...x, front: [...x.front, p] })));
     } else if (tool === 'area' && (d.interior ?? []).length < MAX_INTERIOR_POINTS) {
@@ -426,7 +430,7 @@ export function PlaceMarker({ source, drafts, onChange }: {
             className="w-40 bg-cv-surface border border-cv-border rounded-lg px-3 py-1.5 text-sm text-cv-text focus:outline-none focus:border-cv-accent" />
           {step('door', 'Door', DoorOpen, cur.door.length === 2)}
           {step('inside', 'Inside', MapPin, cur.inside !== null, cur.door.length < 2)}
-          {step('front', 'Front', Footprints, cur.front.length >= 3)}
+          {SHOW_FRONT && step('front', 'Front', Footprints, cur.front.length >= 3)}
           {step('area', 'Shop area', Pentagon, (cur.interior ?? []).length >= 3)}
           {tool === 'front' && (
             <button onClick={() => setTool(null)}

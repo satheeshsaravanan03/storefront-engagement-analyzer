@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, SlidersHorizontal, Store, Users } from 'lucide-react';
 import clsx from 'clsx';
 import { PlaceAdjust } from '@/components/PlaceAdjust';
+import { SHOW_FRONT } from '@/components/PlaceMarker';
 import { SHOP_COLORS } from '@/components/PlaceMarks';
 import type { AnalysisResult, PlaceEvent, PlaceRow, PlacesResult, Visitor, VisitorLink } from '@/lib/api';
 import { layoutSankey, movementOf, type Flow, type SankeyLayout, type VisitorPath } from '@/lib/movement';
@@ -40,8 +41,8 @@ export function ShopCards({ rows, inside }: { rows: PlaceRow[]; inside?: Record<
           ...(inside ? [['Inside now', inside[r.name] ?? 0] as [string, number]] : []),
           ['Peeked in, not counted', r.peeks],
           ['Short visit, not counted', r.shorts ?? 0],
-          ['Stopped in front', r.stopped ?? 'no front area'],
-          ['Passed by', r.passed ?? 'no front area'],
+          // Front-area values: only shown while the Front button is (SHOW_FRONT in PlaceMarker)
+          ...(SHOW_FRONT ? [['Stopped in front', r.stopped ?? 'no front area'], ['Passed by', r.passed ?? 'no front area']] as [string, string | number][] : []),
           ['Average time inside', r.avg_inside_s != null ? `${r.avg_inside_s}s` : 'not seen'],
         ];
         return (

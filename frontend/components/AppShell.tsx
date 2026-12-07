@@ -44,7 +44,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <div className="w-8 h-8 bg-gradient-to-br from-cv-accent to-cv-cyan rounded-lg flex items-center justify-center">
         <Eye size={15} className="text-white" />
       </div>
-      <span className="font-display text-lg text-cv-text leading-tight">Storefront<br className="hidden md:block" /> Engagement</span>
+      <span className="font-display text-lg text-cv-text leading-tight">Engagement<br className="hidden md:block" /> Analysis</span>
     </div>
   );
 
