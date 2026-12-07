@@ -193,8 +193,8 @@ export async function uploadVideo(
   form.append('config', JSON.stringify(config.mode === 'places' ? {
     mode:     'places',
     places:   config.places,
-    stay_sec: config.stay_sec ?? 2.5,
-    stop_sec: config.stop_sec ?? 3,
+    stay_sec: config.stay_sec ?? 0.5,
+    stop_sec: config.stop_sec ?? 1,
   } : {
     confidence:   DETECTION_CONFIDENCE,
     near_ratio:   NEARNESS_RATIO,

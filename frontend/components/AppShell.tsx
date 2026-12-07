@@ -3,14 +3,13 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { Eye, Upload, List, Loader2, Users } from 'lucide-react';
+import { Eye, Upload, List, Loader2 } from 'lucide-react';
 import clsx from 'clsx';
 import { checkBackendHealth } from '@/lib/api';
 
 const NAV = [
   { href: '/dashboard', label: 'Upload & Analyse', icon: Upload },
   { href: '/jobs',      label: 'History',          icon: List },
-  { href: '/leads',     label: 'Leads',            icon: Users },
 ];
 
 function BackendStatus() {

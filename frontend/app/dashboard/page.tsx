@@ -65,7 +65,7 @@ const sameSettings = (a: Settings, b: Settings) =>
 
 // Mall places: how long inside counts as entered, and how long standing in front counts as stopped
 type PlaceSettings = { stay_sec: number; stop_sec: number };
-const DEFAULT_PLACE_SETTINGS: PlaceSettings = { stay_sec: 2.5, stop_sec: 3 };
+const DEFAULT_PLACE_SETTINGS: PlaceSettings = { stay_sec: 0.5, stop_sec: 1 };
 
 const LEVEL_COLORS = ['#E4E6F0', '#C9CCF7', '#8F8AF0', '#4F46E5', '#2E2A86'];
 
@@ -629,7 +629,7 @@ export default function DashboardPage() {
   const [error, setError]             = useState<string | null>(null);
   const [backendOnline, setBackend]   = useState<boolean | null>(null);
   const [config, setConfig]           = useState<Settings>(DEFAULT_SETTINGS);
-  const [mode, setMode]               = useState<AnalysisMode>('stand');
+  const [mode, setMode]               = useState<AnalysisMode>('places');
   const [drafts, setDrafts]           = useState<PlaceDraft[]>(() => [newDraft([])]);
   const [placeConfig, setPlaceConfig] = useState<PlaceSettings>(DEFAULT_PLACE_SETTINGS);
   const stopStream = useRef<(()=>void)|null>(null);
@@ -731,8 +731,6 @@ export default function DashboardPage() {
             {/* Upload / preview */}
             {(state === 'idle' || state === 'uploading' || state === 'error') && (
               <div className="space-y-5">
-                {state !== 'uploading' && <ModeSwitch mode={mode} onChange={setMode} />}
-
                 {!file && (
                   <>
                     <UploadZone onFile={handleFile} disabled={state === 'uploading'}
