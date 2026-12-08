@@ -229,9 +229,10 @@ def test_entering_then_leaving_after_a_stay_gives_enter_and_exit(shop):
     assert evs[0]["time_s"] < evs[1]["time_s"]
 
 
-def test_someone_first_seen_inside_who_walks_out_is_an_exit(shop):
+def test_someone_first_seen_inside_who_walks_out_is_a_departure_not_an_exit(shop):
+    # no entry was seen for them: "left", not an exit
     evs = events(pts_from(walk(700, 380, 550)), shop)
-    assert kinds(evs) == ["exit"]
+    assert kinds(evs) == ["left"]
 
 
 def test_jitter_on_the_door_line_is_not_a_crossing(shop):
@@ -261,9 +262,9 @@ def test_a_long_detour_out_of_the_shop_area_is_neither_an_entry_nor_a_peek(shop)
     assert events(pts_from(path), shop) == []
 
 
-def test_a_track_that_starts_on_the_door_line_and_walks_out_is_an_exit(shop):
+def test_a_track_that_starts_on_the_door_line_and_walks_out_is_a_departure(shop):
     path = [(502, 550), (499, 550)] + [(x, 550) for x in range(480, 390, -10)]
-    assert kinds(events(pts_from(path), shop)) == ["exit"]
+    assert kinds(events(pts_from(path), shop)) == ["left"]
 
 
 def shop_with(**over):
@@ -525,8 +526,8 @@ def test_an_entry_through_the_polygon_then_an_outward_crossing_is_an_exit():
 
 def test_starting_inside_the_polygon_and_walking_out_is_not_an_exit():
     path = [(700, 550)] * 4 + [(400, 550)] * 4
-    assert kinds(events(pts_from(path), shop_with())) == ["exit"]
-    assert events(pts_from(path), shop_with(interior=FLOOR)) == []
+    assert kinds(events(pts_from(path), shop_with())) == ["left"]
+    assert "exit" not in kinds(events(pts_from(path), shop_with(interior=FLOOR)))
 
 
 def test_vanishing_in_the_door_zone_is_still_an_entry_when_a_polygon_is_set():

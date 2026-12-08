@@ -73,7 +73,9 @@ export function PlaceOverlay({ src, places }: { src: string; places: Place[] }) 
         {rect && shops && (
           <svg viewBox={`0 0 ${rect.w} ${rect.h}`}
             style={{ position: 'absolute', left: rect.x, top: rect.y, width: rect.w, height: rect.h, pointerEvents: 'none' }}>
-            <PlaceMarks marks={places} width={rect.w} height={rect.h} unit={1} labels={labels} />
+            {/* the attention zone is drawn with the depth this result was made with (an old result has none: no zone) */}
+            <PlaceMarks marks={places} width={rect.w} height={rect.h} unit={1} labels={labels}
+              depth={places.find(p => p.auto_front != null)?.auto_front} />
           </svg>
         )}
       </div>

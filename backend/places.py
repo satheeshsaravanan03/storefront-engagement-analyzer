@@ -730,12 +730,12 @@ def shop_events(pts: list, shop: dict, fps: float, stay_sec: float, last_fid: fl
         if c["dir"] == "out":
             if skip_out:       # the way back from a peek, or from a crossing that did not count
                 skip_out = False
-            elif cos <= -ENTRY_COS and (not interior or entered):
+            elif cos <= -ENTRY_COS and entered:
                 out.append({**ev, "event": "exit", "reason": "",
                             "confidence": _confidence(c["estimated"], "", age, c["weak"])})
-            elif cos <= -ENTRY_COS and present and n == 0:
-                # was in the shop from the start: the way out is a departure, but not an exit of an entry
-                out.append({**ev, "event": "left", "reason": reason_in,
+            elif cos <= -ENTRY_COS:
+                # no entry was seen for this person: the way out is a departure, not an exit of an entry
+                out.append({**ev, "event": "left", "reason": reason_in if present else "no entry seen",
                             "confidence": _confidence(c["estimated"], "", age, c["weak"])})
             continue
 
@@ -902,6 +902,29 @@ def _one_shop_for_who_came_out(events: List[dict], pts: list, shops: List[dict])
     return [e for e in events if e not in came_out or e["place"] == keep]
 
 
+def _entries_known_by_person(events: List[dict]) -> List[dict]:
+    """
+    A way out with no entry on its own track is a departure ("left"). When the same person is known to have gone into
+    that shop earlier (the tracker lost them inside and re-ID joined the pieces), it is that person's exit.
+    """
+    first_in = {}
+    for e in events:
+        if e["event"] == "enter":
+            key = (e["person_id"], e["place"])
+            first_in[key] = min(first_in.get(key, e["time_s"]), e["time_s"])
+    promoted = {(e["track_id"], e["place"]) for e in events
+                if e["event"] == "left" and first_in.get((e["person_id"], e["place"]), float("inf")) <= e["time_s"]}
+    out = []
+    for e in events:
+        key = (e.get("track_id"), e["place"])
+        if key in promoted and e["event"] == "inside":
+            continue                                   # not someone who was already there: they went in earlier
+        if key in promoted and e["event"] == "left":
+            e = {**e, "event": "exit", "reason": ""}
+        out.append(e)
+    return out
+
+
 def analyze(tracks: Dict[int, list], person_of: Dict[int, int], places: List[dict], frame_w: int, frame_h: int,
             fps: float, last_fid: float, stay_sec: float = 2.5, stop_sec: float = 3.0) -> dict:
     """
@@ -949,6 +972,7 @@ def analyze(tracks: Dict[int, list], person_of: Dict[int, int], places: List[dic
                            "time_s": round(st["stop_start_s"], 2), "frame": int(round(st["stop_start_s"] * fps)),
                            "duration_s": round(st["still_sec"], 1), "confidence": 1.0, "feet_estimated": False,
                            "reason": ""})
+    events = _entries_known_by_person(events)
     events.sort(key=lambda e: (e["time_s"], e["person_id"]))
     return {
         "events": events,
