@@ -1,4 +1,5 @@
 import type { Point } from '@/lib/api';
+import { attentionZone } from '@/lib/attentionZone';
 
 /* A shop as it is drawn: the editor passes unfinished shops, the results page finished ones. */
 export interface ShopMark {
@@ -37,7 +38,7 @@ function Pill({ text, x, y, color, u, faint }: { text: string; x: number; y: num
 
 /* The marks as SVG, in the frame's own pixel space. `unit` is frame pixels per screen pixel, so lines and
    labels keep the same size on screen at any zoom. Thin and light, so the video underneath stays visible. */
-export function PlaceMarks({ marks, width, height, unit, active, labels = true, drafting = false }: {
+export function PlaceMarks({ marks, width, height, unit, active, labels = true, drafting = false, depth }: {
   marks: ShopMark[];
   width: number;
   height: number;
@@ -45,6 +46,7 @@ export function PlaceMarks({ marks, width, height, unit, active, labels = true, 
   active?: number;
   labels?: boolean;
   drafting?: boolean;     // the active shop's floor outline is still being drawn
+  depth?: number;         // attention zone depth in door lengths: when given, the zone outside each door is shaded
 }) {
   const P = (p: Point): [number, number] => [p[0] * width, p[1] * height];
   const poly = (pts: Point[]) => pts.map(p => P(p).join(',')).join(' ');
@@ -66,8 +68,21 @@ export function PlaceMarks({ marks, width, height, unit, active, labels = true, 
         const v = mid && pin ? [pin[0] - mid[0], pin[1] - mid[1]] : null;
         const len = v ? Math.hypot(v[0], v[1]) || 1 : 1;
 
+        // the attention zone outside the door: the backend's own strip, unless a front area was drawn by hand
+        const zone = depth != null && d.front.length < 3 ? attentionZone(d.door, d.inside, depth, width, height) : null;
+
         return (
           <g key={i}>
+            {zone && (
+              <>
+                <polygon points={poly(zone)} fill={color} fillOpacity={0.07 * strong} stroke={color} strokeOpacity={0.45}
+                  strokeWidth={1 * u} strokeDasharray={`${2 * u} ${4 * u}`} />
+                {labels && (
+                  <Pill text="Attention zone" faint color={color} u={u}
+                    x={(P(zone[0])[0] + P(zone[2])[0]) / 2} y={(P(zone[0])[1] + P(zone[2])[1]) / 2} />
+                )}
+              </>
+            )}
             {d.front.length >= 3 && (
               <polygon points={poly(d.front)} fill={color} fillOpacity={0.14} stroke={color} strokeOpacity={0.9}
                 strokeWidth={1.5 * u} strokeDasharray={`${5 * u} ${4 * u}`} />

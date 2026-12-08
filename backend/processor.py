@@ -930,8 +930,9 @@ def process_places_job(
         import torch
 
         # ── Config ──────────────────────────────────────────
-        shops = places_mod.parse_places(config.get("places"))
-        model_name   = str(config.get("model", "yolov8m.pt"))
+        front_depth  = read_setting(config, "front_depth", *places_mod.FRONT_DEPTH)   # attention strip outside each door
+        shops = places_mod.parse_places(config.get("places"), front_depth)
+        model_name  = str(config.get("model", "yolov8m.pt"))
         if model_name not in MALL_MODELS:
             raise ValueError(f"Unknown model: {model_name}")
         confidence   = read_setting(config, "confidence", 0.35, 0.05, 0.95)  # people are small: a lower bar than the stand mode

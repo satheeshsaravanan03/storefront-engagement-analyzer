@@ -286,3 +286,61 @@ def test_tracks_saved_before_visitor_ids_load_with_no_signatures(tmp_path):
     (tmp_path / "tracks.json").write_text(json.dumps(raw), encoding="utf-8")
     back = processor.load_tracks(str(tmp_path))
     assert back["signatures"] == {} and back["person_of"] == {1: 5}
+
+
+# ── the adjusted marks are remembered for the video ───────────
+def _forget_marks():
+    import shutil
+    shutil.rmtree(main.MARKS_DIR, ignore_errors=True)
+
+
+def _saved(job_dir):
+    return main.marks.load(main.MARKS_DIR, main.marks.fingerprint_file(job_dir / "input.mp4"))
+
+
+def test_adjusting_the_marks_saves_them_for_the_video(client, job):
+    _forget_marks()
+    job_id, job_dir = job
+    assert _saved(job_dir) is None
+
+    r = post(client, job_id, [shop(name="Cafe")], stay_sec=1.0, stop_sec=4.0, front_depth=0.8)
+
+    assert r.status_code == 200
+    saved = _saved(job_dir)
+    assert [p["name"] for p in saved["places"]] == ["Cafe"] and saved["places"][0]["door"] == [[0.5, 0.3], [0.5, 0.7]]
+    assert saved["settings"] == {"stay_sec": 1.0, "stop_sec": 4.0, "front_depth": 0.8}
+    assert saved["filename"] == "x.mp4"
+
+
+def test_a_second_adjustment_replaces_the_saved_marks_and_keeps_the_old_ones_beside_them(client, job):
+    _forget_marks()
+    job_id, job_dir = job
+    post(client, job_id, [shop(name="First")])
+    post(client, job_id, [shop(name="Second", door=[[0.4, 0.3], [0.4, 0.7]], inside=[0.8, 0.5])])
+
+    saved = _saved(job_dir)
+    assert saved["places"][0]["name"] == "Second" and saved["places"][0]["door"] == [[0.4, 0.3], [0.4, 0.7]]
+    assert saved["version"] == 2
+    prev = main.MARKS_DIR / f"{main.marks.fingerprint_file(job_dir / 'input.mp4')}.prev.json"
+    assert json.loads(prev.read_text(encoding="utf-8"))["places"][0]["name"] == "First"
+
+
+def test_marks_that_were_refused_are_not_saved(client, job):
+    _forget_marks()
+    job_id, job_dir = job
+    post(client, job_id, [shop(name="Good")])
+    r = post(client, job_id, [shop(door=[[0.5, 0.3], [0.5, 0.31]])])         # a door line far too short
+    assert r.status_code == 400
+    assert _saved(job_dir)["places"][0]["name"] == "Good"
+
+
+def test_a_marks_file_that_cannot_be_written_does_not_fail_the_adjustment(client, job, monkeypatch):
+    _forget_marks()
+    job_id, job_dir = job
+
+    def refuse(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(main.marks, "save", refuse)
+    r = post(client, job_id, [shop()])
+    assert r.status_code == 200 and r.json()["stats"]["entered"] == 1          # the adjusted result stands

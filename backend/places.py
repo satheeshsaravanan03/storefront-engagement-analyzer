@@ -46,6 +46,9 @@ MIN_DOOR_LEN = 0.02       # a door line shorter than this share of the frame is 
 MIN_INSIDE_DIST = 0.01    # the inside point must not sit on the door line
 MIN_FRONT_AREA = 1e-4     # share of the frame
 MIN_INTERIOR_AREA = MIN_FRONT_AREA
+# The automatic attention strip outside every door that has no hand-drawn front area: as wide as the door line and
+# `front_depth` door lengths deep (default, lowest, highest). A share of the door length, so it scales with the frame.
+FRONT_DEPTH = (0.5, 0.1, 2.0)
 INTERIOR_LEAVE_OBS = 2    # samples on one side of a shop polygon before a stay is cut, or presence counts
 SHORT_SEC = 1.0           # polygon time, under stay_sec and with no return through the door, that is a short visit
 
@@ -63,7 +66,17 @@ APPROACH_MOVE = 0.15      # ...having walked at least this share of its height i
 APPROACH_COS = 0.8        # ...and straight toward the pin
 VANISH_GAP_SEC = 0.5      # a track that ends this long before the video does has vanished
 SLOW_SPEED = 0.3          # body heights per second; below this a person is standing, not walking
+# Someone walking straight toward or away from the camera barely moves in the picture, so the test above takes them
+# for standing still. They do change size, though (about 2 to 4 % a second), and a person who stands does not. A
+# stop therefore also needs the position and the apparent size to be steady across a window around each sample.
+STEADY_HALF_SEC = 1.0     # the window reaches this far before and after a sample...
+STEADY_MIN_SPAN = 1.5     # ...and a window that the start or end of the track cuts shorter than this is not trusted
+STEADY_CREDIT_SEC = 0.75  # time given back at each end of a stretch the steady test cut (a 4 s stand reads ~4.6 s, a 1.5 s pause ~1.05 s)
+STEADY_DRIFT = 0.10       # net movement across the window, in body heights per second, at most
+STEADY_SIZE = 0.012       # net change of apparent size across the window, as a share per second, at most
 SPEED_WINDOW_SEC = 0.5
+HIJACK_JUMP = 0.2         # a box that jumps this many body heights between two samples (walking moves ~0.03)...
+HIJACK_MAX_SEC = 1.5      # ...and is back where it was within this long was someone passing in front, not this person
 MAX_GAP_SEC = 1.0         # one observation never stands for more than this much time
 MIN_PASS_SEC = 0.5        # time in the front area before someone counts as passing by
 
@@ -164,8 +177,12 @@ def _parse_interior(raw, name: str) -> List[List[float]]:
     return interior
 
 
-def parse_places(raw) -> List[dict]:
-    """Check the shops sent by the browser and return them in a clean form. Raises ValueError."""
+def parse_places(raw, front_depth: Optional[float] = None) -> List[dict]:
+    """
+    Check the shops sent by the browser and return them in a clean form. Raises ValueError.
+    front_depth: when given, a shop without a drawn front area gets an automatic attention strip outside its
+    door that deep (in door lengths); it is recorded as `auto_front`. None keeps the old behaviour (no strip).
+    """
     if not isinstance(raw, list) or not raw:
         raise ValueError("Mark at least one shop")
     if len(raw) > MAX_PLACES:
@@ -203,8 +220,11 @@ def parse_places(raw) -> List[dict]:
             raise ValueError(f"'{name}': the front area is too small")
 
         interior = _parse_interior(p.get("interior"), name)
-        places.append({"id": f"S{i + 1}", "name": name, "door": [a, b], "inside": inside,
-                       "front": front, "interior": interior})
+        shop = {"id": f"S{i + 1}", "name": name, "door": [a, b], "inside": inside,
+                "front": front, "interior": interior}
+        if front_depth is not None and not front:
+            shop["auto_front"] = float(front_depth)
+        places.append(shop)
     return places
 
 
@@ -233,6 +253,18 @@ def point_in_polygon(poly, p) -> bool:
     return inside
 
 
+def auto_front_strip(a, b, sign: float, depth: float) -> List[tuple]:
+    """
+    The attention strip outside a door: the door line pushed away from the shop by `depth` times its length.
+    Outside is found from the door line and the side the inside pin is on (`sign` of line_side), never assumed:
+    the gradient of line_side is (-dy, dx) / length, so the way out is -sign times that. a and b are pixels.
+    """
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    ox, oy = sign * dy / length * depth * length, -sign * dx / length * depth * length
+    return [a, b, (b[0] + ox, b[1] + oy), (a[0] + ox, a[1] + oy)]
+
+
 def to_pixels(places: List[dict], w: int, h: int) -> List[dict]:
     """
     Shops in pixel coordinates: the door line and its length, which sign of line_side is inside, the unit
@@ -247,13 +279,17 @@ def to_pixels(places: List[dict], w: int, h: int) -> List[dict]:
         mid = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
         vx, vy = pin[0] - mid[0], pin[1] - mid[1]
         depth = math.hypot(vx, vy)
+        sign = 1.0 if line_side(a, b, pin) > 0 else -1.0
+        front = [(x * w, y * h) for x, y in p["front"]]
+        if not front and p.get("auto_front"):
+            front = auto_front_strip(a, b, sign, p["auto_front"])
         out.append({
             "id": p["id"], "name": p["name"], "a": a, "b": b,
             "len": math.hypot(b[0] - a[0], b[1] - a[1]),
-            "sign": 1.0 if line_side(a, b, pin) > 0 else -1.0,
+            "sign": sign,
             "pin": pin, "inward": (vx / depth, vy / depth),
             "region": [a, b, (b[0] + vx, b[1] + vy), (a[0] + vx, a[1] + vy)],
-            "front": [(x * w, y * h) for x, y in p["front"]],
+            "front": front,
             "interior": [(x * w, y * h) for x, y in p.get("interior") or []],
         })
     return out
@@ -327,6 +363,35 @@ def height_samples(tracks: Dict[int, list], frame_h: float) -> List[Tuple[float,
             w, h = x2 - x1, y2 - y1
             if w > 0 and h / w >= UPRIGHT_RATIO and y1 >= EDGE_PX and y2 <= frame_h - EDGE_PX and h >= 0.03 * frame_h:
                 out.append((float(y2), float(h)))
+    return out
+
+
+def drop_hijacks(obs: list, fps: float) -> list:
+    """
+    A tracker can hand a person's id to someone who walks in front for a moment and give it back afterwards:
+    the box jumps to the other person and, a few samples later, jumps back. Those samples belong to the other
+    person (who has a track of their own), so they are dropped. obs: [(fid, x1, y1, x2, y2)] in time order.
+    A jump that is not followed by a return is left alone.
+    """
+    def at(o):
+        return (o[1] + o[3]) / 2.0, float(o[4]), max(o[4] - o[2], 1.0)
+
+    max_frames = HIJACK_MAX_SEC * max(fps, 1.0)
+    out, i, n = [], 0, len(obs)
+    while i < n:
+        out.append(obs[i])
+        if i + 1 < n:
+            x0, y0, h0 = at(obs[i])
+            x1, y1, _ = at(obs[i + 1])
+            if math.hypot(x1 - x0, y1 - y0) > HIJACK_JUMP * h0:
+                k = i + 2
+                while k < n and obs[k][0] - obs[i][0] <= max_frames:
+                    xk, yk, _ = at(obs[k])
+                    if math.hypot(xk - x0, yk - y0) <= HIJACK_JUMP * h0:
+                        i = k - 1            # samples i+1 .. k-1 were someone else
+                        break
+                    k += 1
+        i += 1
     return out
 
 
@@ -674,15 +739,59 @@ def shop_events(pts: list, shop: dict, fps: float, stay_sec: float, last_fid: fl
 
 
 # ── Front area ────────────────────────────────────────────────
+def _steady(pts: list, j: int, fps: float) -> bool:
+    """
+    Whether the person is really standing at observation j: across the window around it, the feet have not
+    drifted and the person has not grown or shrunk in the picture (walking along the camera's depth does both
+    slowly). The ends of the window are medians of a few observations so a jittery box does not decide it.
+    A window shorter than STEADY_MIN_SPAN (the start or end of a track) is too short to tell walking along the
+    camera's depth from standing, so the sample is not counted as steady.
+    """
+    fid = pts[j][0]
+    lo = hi = j
+    while lo > 0 and (fid - pts[lo - 1][0]) / fps <= STEADY_HALF_SEC:
+        lo -= 1
+    while hi + 1 < len(pts) and (pts[hi + 1][0] - fid) / fps <= STEADY_HALF_SEC:
+        hi += 1
+    span = (pts[hi][0] - pts[lo][0]) / fps
+    if span < STEADY_MIN_SPAN:
+        return False
+    n = max(1, (hi - lo + 1) // 4)
+    head, tail = pts[lo:lo + n], pts[hi - n + 1:hi + 1]
+    med = lambda rows, i: float(np.median([r[i] for r in rows]))
+    h0, h1 = med(head, 4), med(tail, 4)
+    body = float(np.median([p[4] for p in pts[lo:hi + 1]]))
+    drift = math.hypot(med(tail, 1) - med(head, 1), med(tail, 2) - med(head, 2)) / body / span
+    return drift <= STEADY_DRIFT and abs(h1 - h0) / max(h0, 1.0) / span <= STEADY_SIZE
+
+
 def front_stats(pts: list, shop: dict, fps: float) -> Optional[dict]:
-    """Seconds with the feet in the shop's front area, and the longest unbroken stretch of it spent standing still."""
+    """
+    Seconds with the feet in the shop's front area, and the longest unbroken stretch of it spent standing still.
+    Standing still is slow movement (SLOW_SPEED) that is also steady (`_steady`). The steady test looks half a
+    window to each side, so a stretch it cuts is given STEADY_CREDIT_SEC back at each cut end, as far as the
+    track has time there: a person who stands for 4 seconds is measured as about 4, not as 4 minus the window.
+    """
     poly = shop["front"]
     if not poly:
         return None
+    t_first, t_last = pts[0][0] / fps, pts[-1][0] / fps
     front = still = run = 0.0
     run_start = still_start = None
+    start_bonus = 0.0
+    last_end = 0.0      # the time the last slow sample stands for up to
+    prev_cut = False    # the sample before was slow in the picture but not steady
+
+    def close(cut_end: bool):
+        nonlocal still, still_start, run, run_start, start_bonus
+        if run_start is not None:
+            total = run + start_bonus + (min(STEADY_CREDIT_SEC, max(0.0, t_last - last_end)) if cut_end else 0.0)
+            if total > still:
+                still, still_start = total, run_start - start_bonus
+        run, run_start, start_bonus = 0.0, None, 0.0
+
     for j, (fid, x, y, _, body_h) in enumerate(pts):
-        slow, dt = False, 0.0
+        slow, dt, cut = False, 0.0, False
         if point_in_polygon(poly, (x, y)):
             dt = min((pts[j + 1][0] - fid) / fps, MAX_GAP_SEC) if j + 1 < len(pts) else 0.0
             front += dt
@@ -691,14 +800,22 @@ def front_stats(pts: list, shop: dict, fps: float) -> Optional[dict]:
                 k -= 1
             span = (fid - pts[k][0]) / fps
             slow = span >= SPEED_WINDOW_SEC and math.hypot(x - pts[k][1], y - pts[k][2]) / body_h / span <= SLOW_SPEED
+            if slow and not _steady(pts, j, fps):
+                slow, cut = False, True    # slow in the picture, but the person is changing size or drifting
         if not slow:
-            run, run_start = 0.0, None   # walking, or out of the area: the stretch is over
+            close(cut)       # walking, drifting, or out of the area: the stretch is over
+            prev_cut = cut
             continue
         if run_start is None:
             run_start = fid / fps
+            start_bonus = min(STEADY_CREDIT_SEC, max(0.0, run_start - t_first)) if prev_cut else 0.0
+        prev_cut = False
         run += dt
-        if run > still:
-            still, still_start = run, run_start
+        last_end = fid / fps + dt
+        total = run + start_bonus
+        if total > still:
+            still, still_start = total, run_start - start_bonus
+    close(False)
     return {"front_sec": front, "still_sec": still, "stop_start_s": still_start}
 
 
@@ -722,7 +839,8 @@ def analyze(tracks: Dict[int, list], person_of: Dict[int, int], places: List[dic
     how much of the work used estimated feet, and the feet of every track (in memory, for drawing the video).
     """
     shops = to_pixels(places, frame_w, frame_h)
-    seen = {tid: sorted(obs) for tid, obs in tracks.items() if len(obs) >= 2}
+    seen = {tid: drop_hijacks(sorted(obs), fps) for tid, obs in tracks.items() if len(obs) >= 2}
+    seen = {tid: obs for tid, obs in seen.items() if len(obs) >= 2}
     people = {tid: obs for tid, obs in seen.items() if not is_fixture(obs, fps, last_fid)}
     model = HeightModel.fit(height_samples(people, frame_h), frame_h)
     events: List[dict] = []

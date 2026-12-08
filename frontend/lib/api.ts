@@ -32,6 +32,7 @@ export interface Place {
   inside: Point;          // a point on the inside of the door line: it tells which way is in
   front: Point[];         // floor area in front of the shop; empty when not marked
   interior?: Point[];     // shop floor outline; empty or absent when not marked
+  auto_front?: number;    // results only: the attention zone depth (door lengths) the analysis used for this shop
 }
 
 export type PlaceEventKind = 'enter' | 'exit' | 'peek' | 'short' | 'stop';
@@ -63,6 +64,8 @@ export interface PlaceRow {
   has_front: boolean;
   stopped: number | null;      // null when no front area was marked
   passed: number | null;
+  attention?: number | null;   // stopped in front and never went in; null when the shop has no front strip
+  attention_ids?: number[];
   entered_ids: number[];
   stopped_ids: number[];
 }
@@ -185,6 +188,7 @@ export async function uploadVideo(
     places?: Place[];      // mall places: the marked shops
     stay_sec?: number;     // mall places: seconds inside that count as entered
     stop_sec?: number;     // mall places: seconds standing in front that count as stopped
+    front_depth?: number;  // mall places: depth of the attention strip outside each door, in door lengths
   }
 ): Promise<{ job_id: string }> {
   const form = new FormData();
@@ -195,6 +199,7 @@ export async function uploadVideo(
     places:   config.places,
     stay_sec: config.stay_sec ?? 0.5,
     stop_sec: config.stop_sec ?? 1,
+    front_depth: config.front_depth ?? 0.5,
   } : {
     confidence:   DETECTION_CONFIDENCE,
     near_ratio:   NEARNESS_RATIO,
@@ -216,12 +221,57 @@ export async function uploadVideo(
   return res.json();
 }
 
+/* ── Marks remembered per video ───────────────────────────── */
+export interface VideoMarksRecord {
+  fingerprint: string;
+  filename: string;
+  places: Place[];
+  settings: { stay_sec?: number; stop_sec?: number; front_depth?: number };
+  version: number;
+  updated_at: number;
+}
+
+/* The marks saved for this video, or null when there are none. Throws when the check itself fails (the server is
+   down, slow or answered with an error), so the caller can tell "nothing saved" from "could not look". */
+export async function getVideoMarks(fingerprint: string, timeoutMs = 8000): Promise<VideoMarksRecord | null> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${BACKEND}/api/marks/${fingerprint}`, { signal: ctl.signal });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Saved marks could not be read (${res.status})`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* Save the marks for a video: create them, or replace the saved ones. Never blocks the analysis. */
+export async function saveVideoMarks(
+  fingerprint: string,
+  body: { places: Place[]; settings?: VideoMarksRecord['settings']; filename?: string },
+  exists: boolean,
+): Promise<void> {
+  const send = (url: string, method: string, payload: object) =>
+    fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  try {
+    if (exists) {
+      await send(`${BACKEND}/api/marks/${fingerprint}`, 'PUT', body);
+      return;
+    }
+    const res = await send(`${BACKEND}/api/marks`, 'POST', { ...body, fingerprint });
+    if (res.status === 409) await send(`${BACKEND}/api/marks/${fingerprint}`, 'PUT', body);   // saved meanwhile elsewhere
+  } catch {
+    /* the analysis goes on without remembering the marks */
+  }
+}
+
 /* ── Adjust the marks of a finished mall places job ───────── */
 // The tracked people are saved with the job, so this analyses them again with the new marks (nobody is detected twice)
 export async function recomputePlaces(
   jobId: string,
   places: Place[],
-  settings: { stay_sec?: number; stop_sec?: number } = {},
+  settings: { stay_sec?: number; stop_sec?: number; front_depth?: number } = {},
 ): Promise<AnalysisResult> {
   const res = await fetch(`${BACKEND}/api/jobs/${jobId}/recompute`, {
     method: 'POST',

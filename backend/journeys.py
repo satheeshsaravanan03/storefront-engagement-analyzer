@@ -63,7 +63,7 @@ def inside_times(events: List[dict]) -> List[float]:
 def summarize(events: List[dict], front: List[dict], places: List[dict]) -> dict:
     """Numbers per shop, the overlaps between shops, and the order people went through them."""
     names = [p["name"] for p in places]
-    has_front = {p["name"]: bool(p["front"]) for p in places}
+    has_front = {p["name"]: bool(p["front"]) or bool(p.get("auto_front")) for p in places}
     by_place = {n: [e for e in events if e["place"] == n] for n in names}
 
     entered = {n: {e["person_id"] for e in by_place[n] if e["event"] == "enter"} for n in names}
@@ -88,6 +88,9 @@ def summarize(events: List[dict], front: List[dict], places: List[dict]) -> dict
             "has_front": has_front[n],
             "stopped": len(stopped[n]) if has_front[n] else None,
             "passed": len(in_front[n] - stopped[n] - entered[n]) if has_front[n] else None,
+            # attention: stopped in front of the shop and never went in. Each person counts once per shop
+            "attention": len(stopped[n] - entered[n]) if has_front[n] else None,
+            "attention_ids": sorted(stopped[n] - entered[n]),
             "entered_ids": sorted(entered[n]),
             "stopped_ids": sorted(stopped[n]),
         })

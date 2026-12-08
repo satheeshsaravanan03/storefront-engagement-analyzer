@@ -41,6 +41,8 @@ export function ShopCards({ rows, inside }: { rows: PlaceRow[]; inside?: Record<
           ...(inside ? [['Inside now', inside[r.name] ?? 0] as [string, number]] : []),
           ['Peeked in, not counted', r.peeks],
           ['Short visit, not counted', r.shorts ?? 0],
+          // Stopped in the zone outside the door and never went in (an old result has no zone: left out)
+          ...(r.attention != null ? [["Attention (stopped, didn't enter)", r.attention] as [string, number]] : []),
           // Front-area values: only shown while the Front button is (SHOW_FRONT in PlaceMarker)
           ...(SHOW_FRONT ? [['Stopped in front', r.stopped ?? 'no front area'], ['Passed by', r.passed ?? 'no front area']] as [string, string | number][] : []),
           ['Average time inside', r.avg_inside_s != null ? `${r.avg_inside_s}s` : 'not seen'],

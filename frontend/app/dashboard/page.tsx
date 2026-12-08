@@ -7,10 +7,11 @@ import {
   Loader2, Sliders, X, Download, Zap, Film,
   ChevronDown, Plus, Eye, Store,
 } from 'lucide-react';
-import { uploadVideo, streamJobUpdates, checkBackendHealth, type AnalysisMode, type AnalysisResult, type Place } from '@/lib/api';
+import { uploadVideo, streamJobUpdates, checkBackendHealth, getVideoMarks, saveVideoMarks, type AnalysisMode, type AnalysisResult, type Place } from '@/lib/api';
+import { videoFingerprint } from '@/lib/videoFingerprint';
 import { SummaryCards, UploadedVideo, ViewersTable } from '@/components/EngagementResults';
 import { MatchedLeads } from '@/components/MatchedLeads';
-import { PlaceMarker, SHOW_FRONT, draftsReady, newDraft, toPlaces, type PlaceDraft } from '@/components/PlaceMarker';
+import { PlaceMarker, SHOW_FRONT, draftsReady, newDraft, toDrafts, toPlaces, type PlaceDraft } from '@/components/PlaceMarker';
 import { AnnotatedVideo, MallResultVideos } from '@/components/AnnotatedVideo';
 import { PlaceMarks } from '@/components/PlaceMarks';
 import { fitRect } from '@/lib/fit';
@@ -64,8 +65,9 @@ const sameSettings = (a: Settings, b: Settings) =>
   (Object.keys(a) as (keyof Settings)[]).every(k => a[k] === b[k]);
 
 // Mall places: how long inside counts as entered, and how long standing in front counts as stopped
-type PlaceSettings = { stay_sec: number; stop_sec: number };
-const DEFAULT_PLACE_SETTINGS: PlaceSettings = { stay_sec: 0.5, stop_sec: 1 };
+// front_depth: how far out from each door, in door lengths, someone standing still counts as giving attention
+type PlaceSettings = { stay_sec: number; stop_sec: number; front_depth: number };
+const DEFAULT_PLACE_SETTINGS: PlaceSettings = { stay_sec: 0.5, stop_sec: 1, front_depth: 0.5 };
 
 const LEVEL_COLORS = ['#E4E6F0', '#C9CCF7', '#8F8AF0', '#4F46E5', '#2E2A86'];
 
@@ -187,12 +189,12 @@ function PlaceSettingsPanel({ config, onChange }: {
       <SettingSlider label="Inside to count as entered" unit="s" min={0.5} max={10} step={0.5} value={config.stay_sec}
         hint="Stepping in and straight back out sooner than this is a peek, not an entry. Going out of view inside also counts."
         onChange={v => onChange('stay_sec', v)} />
-      {SHOW_FRONT && (
-        <SettingSlider label="Standing in front to count as stopped" unit="s" min={1} max={30} step={0.5} value={config.stop_sec}
-          hint="Time standing nearly still in the front area. Needs a front area marked for the shop."
-          onChange={v => onChange('stop_sec', v)} />
-      )}
-      <p className="text-cv-sub text-xs leading-relaxed">
+      <SettingSlider label="Standing in front to count as attention" unit="s" min={0.5} max={30} step={0.5} value={config.stop_sec}
+        hint="Someone standing nearly still just outside a shop door for this long, and not going in, is counted as attention."
+        onChange={v => onChange('stop_sec', v)} />
+      <SettingSlider label="Attention zone depth" unit="x" min={0.1} max={2} step={0.1} value={config.front_depth}
+        hint="How far out from the door the zone reaches, in door widths. Make it larger if people stand further back."
+        onChange={v => onChange('front_depth', v)} />      <p className="text-cv-sub text-xs leading-relaxed">
         People are detected and tracked automatically. Only their feet are checked against the marks you draw.
       </p>
     </div>
@@ -366,7 +368,7 @@ function TipsAccordion({ tips }: { tips: string[] }) {
 /* ── Live preview frame ───────────────────────────────────── */
 const SHOW_PAUSE = false;   // the Pause / Play button on the live preview is hidden for now; true shows it again
 
-function LivePreview({ result, marks }: { result: AnalysisResult; marks?: Place[] }) {
+function LivePreview({ result, marks, depth }: { result: AnalysisResult; marks?: Place[]; depth?: number }) {
   const fd = result.frame_data;
   const places = result.mode === 'places';
   const pct = Math.round(result.progress ?? 0);
@@ -462,7 +464,7 @@ function LivePreview({ result, marks }: { result: AnalysisResult; marks?: Place[
           {marks && fit && (
             <svg viewBox={`0 0 ${fit.w} ${fit.h}`}
               style={{ position: 'absolute', left: fit.x, top: fit.y, width: fit.w, height: fit.h, pointerEvents: 'none' }}>
-              <PlaceMarks marks={marks} width={fit.w} height={fit.h} unit={1} />
+              <PlaceMarks marks={marks} width={fit.w} height={fit.h} unit={1} depth={depth} />
             </svg>
           )}
           <div className="absolute top-3 left-3 flex items-center gap-1.5 bg-black/75 backdrop-blur-sm px-3 py-1.5 rounded-lg">
@@ -639,6 +641,15 @@ export default function DashboardPage() {
   const [drafts, setDrafts]           = useState<PlaceDraft[]>(() => [newDraft([])]);
   const [placeConfig, setPlaceConfig] = useState<PlaceSettings>(DEFAULT_PLACE_SETTINGS);
   const stopStream = useRef<(()=>void)|null>(null);
+  // Marks remembered for this video: its fingerprint, whether the backend already holds marks for it, and whether
+  // they were restored into the editor (which shows the "Marks restored" line)
+  const fingerprint = useRef<string | null>(null);
+  const marksSaved  = useRef(false);
+  const picked      = useRef(0);   // counts videos chosen, so a slow check for an old one is ignored
+  const [restored, setRestored] = useState(false);
+  const [restoring, setRestoring] = useState(false);          // looking for saved marks: marking is locked
+  const [restoreNote, setRestoreNote] = useState<string | null>(null);   // the check failed; marks are drawn by hand
+  const [restoreTick, setRestoreTick] = useState(0);          // goes up when marks were restored
 
   useEffect(() => {
     let alive = true;
@@ -662,11 +673,42 @@ export default function DashboardPage() {
   const handleFile = useCallback((f: File) => {
     setFile(f); setResult(null); setState('idle'); setError(null);
     setDrafts([newDraft([])]);   // marks belong to one frame of one video
+    setRestored(false); setRestoreNote(null); fingerprint.current = null; marksSaved.current = false;
+    const pick = ++picked.current;
+    setRestoring(true);   // marking is locked until we know whether this video has saved marks
+    // Ask whether this very video was marked before. Whatever happens, the lock is lifted at the end and the
+    // marks can be drawn by hand.
+    (async () => {
+      try {
+        const fp = await videoFingerprint(f);
+        if (!fp) return;                                  // this browser cannot fingerprint: marks are not remembered
+        let saved: Awaited<ReturnType<typeof getVideoMarks>> = null;
+        try {
+          saved = await getVideoMarks(fp);
+        } catch {
+          if (picked.current === pick) setRestoreNote('Could not check for saved marks. Mark the shops as usual.');
+        }
+        if (picked.current !== pick) return;              // another video was chosen (or this one removed) meanwhile
+        fingerprint.current = fp;                         // marks are saved under it when the analysis starts
+        if (!saved || !saved.places?.length) return;
+        marksSaved.current = true;
+        setDrafts(toDrafts(saved.places));
+        setPlaceConfig(p => ({ ...p, ...saved.settings }));
+        setRestored(true);
+        setRestoreTick(n => n + 1);                       // the marker drops whatever tool was selected
+      } finally {
+        if (picked.current === pick) setRestoring(false);
+      }
+    })();
   }, []);
 
   const handleStart = async () => {
     if (!file) return;
     setState('uploading'); setError(null);
+    if (mode === 'places' && fingerprint.current) {
+      // remember these marks for this video (after any edits); never holds up or fails the analysis
+      void saveVideoMarks(fingerprint.current, { places: toPlaces(drafts), settings: placeConfig, filename: file.name }, marksSaved.current);
+    }
     try {
       const { job_id } = await uploadVideo(file, mode === 'places'
         ? { mode, places: toPlaces(drafts), ...placeConfig }
@@ -689,11 +731,13 @@ export default function DashboardPage() {
     setFile(null); setJobId(null); setResult(null);
     setState('idle'); setError(null);
     setDrafts([newDraft([])]);
+    picked.current++; fingerprint.current = null; marksSaved.current = false;
+    setRestored(false); setRestoring(false); setRestoreNote(null);
   };
 
   const places = mode === 'places';   // the mode switch is hidden once a video is processing, so this is the job's mode too
   const marksReady = draftsReady(drafts);
-  const canStart = !!file && !!backendOnline && state !== 'uploading' && (!places || marksReady);
+  const canStart = !!file && !!backendOnline && state !== 'uploading' && !restoring && (!places || marksReady);
   const showSettings = state === 'idle' || state === 'uploading' || state === 'error';
   const eyebrow = { idle: 'NEW ANALYSIS', uploading: 'NEW ANALYSIS', processing: 'IN PROGRESS', done: 'RESULTS', error: 'NEW ANALYSIS' }[state];
 
@@ -762,8 +806,21 @@ export default function DashboardPage() {
                       <button onClick={handleReset} title="Remove video" className="text-cv-sub hover:text-cv-red transition-colors"><X size={17} /></button>
                     </div>
 
+                    {places && restored && (
+                      <div className="flex items-center gap-2 rounded-xl border border-cv-accent/30 bg-cv-accent/[0.06] px-4 py-2.5 text-sm text-cv-text">
+                        <CheckCircle2 size={16} className="text-cv-accent flex-shrink-0" />
+                        Marks restored. Edit, or click Analyse.
+                      </div>
+                    )}
+                    {places && restoreNote && !restoring && (
+                      <div className="flex items-center gap-2 rounded-xl border border-cv-border bg-cv-surface px-4 py-2.5 text-sm text-cv-sub">
+                        <AlertTriangle size={16} className="text-cv-amber flex-shrink-0" />
+                        {restoreNote}
+                      </div>
+                    )}
                     {places
-                      ? <PlaceMarker key={`${file.name}-${file.size}-${file.lastModified}`} source={file} drafts={drafts} onChange={setDrafts} />
+                      ? <PlaceMarker key={`${file.name}-${file.size}-${file.lastModified}`} source={file} drafts={drafts} onChange={setDrafts}
+                          depth={placeConfig.front_depth} resetKey={restoreTick} busy={restoring ? 'Restoring saved marks...' : null} />
                       : <VideoPreview file={file} hint="Preview. Best results: camera at the display, facing the people who approach." />}
                     <StartButton onStart={handleStart} canStart={canStart}
                       starting={state === 'uploading'} backendOnline={backendOnline}
@@ -777,7 +834,8 @@ export default function DashboardPage() {
             <AnimatePresence>
               {state === 'processing' && (
                 <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="space-y-5">
-                  <LivePreview result={result ?? {} as AnalysisResult} marks={places ? toPlaces(drafts) : undefined} />
+                  <LivePreview result={result ?? {} as AnalysisResult} marks={places ? toPlaces(drafts) : undefined}
+                    depth={places ? placeConfig.front_depth : undefined} />
                   {places && result?.live_places && (
                     <LivePlacesBoard live={result.live_places} />
                   )}

@@ -131,11 +131,18 @@ type Drag = { kind: 'door' | 'pin' | 'front' | 'area'; idx: number; moved: boole
    inside the shop; it sets which side is in, which way people walk in, and how deep the shop area is, and the
    shaded area is exactly what the analysis uses. Front area: optional. Everything is stored as fractions of the
    frame. The video is a file the user chose, or a URL (to adjust the marks of a finished job). */
-export function PlaceMarker({ source, drafts, onChange }: {
+export function PlaceMarker({ source, drafts, onChange, depth, busy = null, resetKey = 0 }: {
   source: File | string;
   drafts: PlaceDraft[];
   onChange: (d: PlaceDraft[]) => void;
+  depth?: number;          // attention zone depth in door lengths: the zone outside each door is shaded
+  busy?: string | null;    // a message while something is loading (saved marks): marking is locked until it is null
+  resetKey?: number;       // goes up when the marks were replaced from outside (restored): no tool stays selected
 }) {
+  const lockRef = useRef<HTMLDivElement>(null);
+  const locked = busy !== null;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
   const wrapRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const frameRef = useRef<HTMLCanvasElement | null>(null);   // the captured frame, without the marks
@@ -166,6 +173,22 @@ export function PlaceMarker({ source, drafts, onChange }: {
     history.current = []; setCanUndo(false);
     return () => { if (typeof source !== 'string') URL.revokeObjectURL(u); };
   }, [source]);
+
+  // `inert` takes everything inside out of reach at once: clicks, focus and the keyboard
+  useEffect(() => {
+    const el = lockRef.current;
+    if (!el) return;
+    if (locked) el.setAttribute('inert', ''); else el.removeAttribute('inert');
+  }, [locked]);
+
+  // Marks that came from outside (restored for this video) replace what was here: nothing is being drawn, so no
+  // tool stays selected, and a click on the picture cannot move a restored mark
+  useEffect(() => {
+    if (!resetKey) return;
+    setTool(null); setActive(0); setDragging(false);
+    history.current = []; setCanUndo(false);
+    press.current = null; drag.current = null;
+  }, [resetKey]);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -293,7 +316,7 @@ export function PlaceMarker({ source, drafts, onChange }: {
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || lockedRef.current) return;
     press.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y, moved: false };
     e.currentTarget.setPointerCapture(e.pointerId);
   };
@@ -317,6 +340,7 @@ export function PlaceMarker({ source, drafts, onChange }: {
   };
 
   const onKey = (e: KeyboardEvent) => {
+    if (lockedRef.current) return;
     const tag = (e.target as HTMLElement).tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
@@ -389,7 +413,7 @@ export function PlaceMarker({ source, drafts, onChange }: {
 
   const handle = (p: Point, kind: Drag['kind'], idx: number) => {
     const [x, y] = [p[0] * size.w, p[1] * size.h];
-    const draggable = kind === 'area' ? tool === null || tool === 'area' : !tool;
+    const draggable = !locked && (kind === 'area' ? tool === null || tool === 'area' : !tool);
     return (
       <g key={`${kind}${idx}`} style={{ pointerEvents: draggable ? 'all' : 'none', cursor: 'grab' }} onPointerDown={e => startDrag(e, kind, idx)}>
         <circle cx={x} cy={y} r={16 * unit} fill="transparent" />
@@ -399,7 +423,14 @@ export function PlaceMarker({ source, drafts, onChange }: {
   };
 
   return (
-    <div className="glow-border bg-cv-card rounded-2xl overflow-hidden">
+    <div className="glow-border bg-cv-card rounded-2xl overflow-hidden relative" aria-busy={locked}>
+      {busy !== null && (
+        <div role="status" aria-live="polite"
+          className="absolute inset-0 z-20 flex items-center justify-center gap-2 bg-cv-card/70 backdrop-blur-[1px] text-cv-text text-sm font-medium">
+          <Loader2 size={16} className="animate-spin text-cv-accent" /> {busy}
+        </div>
+      )}
+      <div ref={lockRef}>
       <video ref={videoRef} src={url ?? undefined} muted playsInline preload="auto"
         className="absolute h-px w-px opacity-0 pointer-events-none"
         onLoadedMetadata={e => setDuration(e.currentTarget.duration || 0)}
@@ -479,7 +510,7 @@ export function PlaceMarker({ source, drafts, onChange }: {
             style={{ width: box, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, transformOrigin: '0 0' }}>
             <canvas ref={canvasRef} className="block w-full h-full" />
             <svg viewBox={`0 0 ${size.w} ${size.h}`} className="absolute inset-0 w-full h-full" style={{ pointerEvents: 'none' }}>
-              <PlaceMarks marks={shown} width={size.w} height={size.h} unit={unit} active={active} drafting={tool === 'area'} />
+              <PlaceMarks marks={shown} width={size.w} height={size.h} unit={unit} active={active} drafting={tool === 'area'} depth={depth} />
               {cur && (
                 <g>
                   {cur.door.map((p, k) => handle(p, 'door', k))}
@@ -549,6 +580,7 @@ export function PlaceMarker({ source, drafts, onChange }: {
             style={{ background: `linear-gradient(to right, #4F46E5 ${(time / Math.max(duration - 0.1, 0.1)) * 100}%, #E2E4EE ${(time / Math.max(duration - 0.1, 0.1)) * 100}%)` }} />
         </div>
       )}
+      </div>
     </div>
   );
 }

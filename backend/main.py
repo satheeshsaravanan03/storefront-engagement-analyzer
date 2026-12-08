@@ -31,7 +31,7 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 def _load_env_file():
@@ -53,6 +53,7 @@ from identity import MEMORY_SEC
 from processor import (process_video_job, process_places_job, analyze_places_job, load_tracks, read_setting,
                        JobStore, STAY_SEC, STOP_SEC)
 import faces
+import marks
 import meta
 import places
 import serp
@@ -164,7 +165,8 @@ async def analyze_video(
     mode = "places" if cfg.get("mode") == "places" else "stand"
     if mode == "places":
         try:
-            cfg["places"] = places.parse_places(cfg.get("places"))
+            cfg["front_depth"] = read_setting(cfg, "front_depth", *places.FRONT_DEPTH)
+            cfg["places"] = places.parse_places(cfg.get("places"), cfg["front_depth"])
         except ValueError as e:
             raise HTTPException(400, detail=str(e))
 
@@ -401,10 +403,81 @@ async def get_identities(job_id: str):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
+# ── Shop marks remembered per video ───────────────────────────
+# One JSON file per video fingerprint, apart from the jobs. A folder without a job.json is not read as a job.
+MARKS_DIR = OUTPUT_BASE / "video_marks"
+
+
+class VideoMarks(BaseModel):
+    places: list
+    settings: Optional[dict] = None
+    filename: Optional[str] = None
+    fingerprint: Optional[str] = None   # POST only: which video these marks belong to
+
+
+def _marks_or_404(fp: str) -> dict:
+    if not marks.valid_fingerprint(fp):
+        raise HTTPException(400, detail="The video fingerprint must be 64 hex characters")
+    found = marks.load(MARKS_DIR, fp)
+    if found is None:
+        raise HTTPException(404, detail="No marks saved for this video")
+    return found
+
+
+@app.head("/api/marks/{fingerprint}")
+async def check_marks(fingerprint: str):
+    """Cheap check: 200 when marks are saved for this video, 404 when not."""
+    _marks_or_404(fingerprint)
+    return Response(status_code=200)
+
+
+@app.get("/api/marks/{fingerprint}")
+async def get_marks(fingerprint: str):
+    return _marks_or_404(fingerprint)
+
+
+@app.post("/api/marks", status_code=201)
+async def create_marks(body: VideoMarks):
+    """Save marks for a video that has none. 409 when it already has some (use PUT to replace them)."""
+    try:
+        return marks.save(MARKS_DIR, body.fingerprint or "", body.places, body.settings, body.filename or "",
+                          create_only=True)
+    except FileExistsError:
+        raise HTTPException(409, detail="Marks are already saved for this video")
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e))
+
+
+@app.put("/api/marks/{fingerprint}")
+async def update_marks(fingerprint: str, body: VideoMarks):
+    """Replace the marks saved for a video. The previous version is kept beside it as <fingerprint>.prev.json."""
+    _marks_or_404(fingerprint)
+    try:
+        return marks.save(MARKS_DIR, fingerprint, body.places, body.settings, body.filename or "")
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e))
+
+
 class PlacesUpdate(BaseModel):
     places: list
     stay_sec: Optional[float] = None
     stop_sec: Optional[float] = None
+    front_depth: Optional[float] = None
+
+
+def _remember_marks(job: dict, raw_places: list, stay: float, stop: float, depth: float) -> bool:
+    """
+    Keep the marks a job was just adjusted to as the saved marks of its video, so uploading that video again
+    restores them. The video is found by fingerprinting the file the job kept. Never raises: the adjusted
+    result is already stored, and a marks file that cannot be written must not undo it.
+    """
+    try:
+        marks.save(MARKS_DIR, marks.fingerprint_file(job["video_path"]), raw_places,
+                   {"stay_sec": stay, "stop_sec": stop, "front_depth": depth}, job.get("filename") or "")
+        return True
+    except Exception as e:
+        print(f"[marks] could not remember the adjusted marks of {job.get('filename')}: {e}")
+        return False
 
 
 @app.post("/api/jobs/{job_id}/recompute")
@@ -424,7 +497,11 @@ async def recompute_places(job_id: str, body: PlacesUpdate):
     if not (job_dir / "tracks.json").is_file():
         raise HTTPException(409, detail="This job was analysed before marks could be adjusted. Upload the video again.")
     try:
-        shops = places.parse_places(body.places)
+        # the attention strip depth: what was asked, else what the job was run with, else the default
+        depth = read_setting({"front_depth": body.front_depth if body.front_depth is not None
+                              else (job.get("config") or {}).get("front_depth", places.FRONT_DEPTH[0])},
+                             "front_depth", *places.FRONT_DEPTH)
+        shops = places.parse_places(body.places, depth)
         stats = job.get("stats") or {}
         asked = {"stay_sec": body.stay_sec if body.stay_sec is not None else stats.get("stay_sec", STAY_SEC[0]),
                  "stop_sec": body.stop_sec if body.stop_sec is not None else stats.get("stop_sec", STOP_SEC[0])}
@@ -448,8 +525,10 @@ async def recompute_places(job_id: str, body: PlacesUpdate):
         raise HTTPException(500, detail=f"Could not apply the new marks: {e}")
     finally:
         jobs.update(job_id, {"recomputing": False, "phase": "", "progress": 100})   # also after a failure: the old result stands
-    jobs.update(job_id, {"config": {**(job.get("config") or {}), "places": shops, "stay_sec": stay, "stop_sec": stop}})
+    jobs.update(job_id, {"config": {**(job.get("config") or {}), "places": shops, "stay_sec": stay, "stop_sec": stop,
+                                                 "front_depth": depth}})
     _save_job(job_id)
+    _remember_marks(job, body.places, stay, stop, depth)   # the edited marks come back when this video is uploaded again
     return _build_response(job_id, jobs.get(job_id))
 
 

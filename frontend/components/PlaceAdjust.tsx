@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { Loader2, SlidersHorizontal, X } from 'lucide-react';
 import { getDownloadUrl, recomputePlaces, type AnalysisResult, type Place } from '@/lib/api';
 import { PlaceMarker, draftsReady, toDrafts, toPlaces, type PlaceDraft } from '@/components/PlaceMarker';
+import { DEFAULT_FRONT_DEPTH } from '@/lib/attentionZone';
 
 /* Move the marks of a finished job and get the new result without analysing the video again. */
 export function PlaceAdjust({ jobId, places, onDone }: { jobId: string; places: Place[]; onDone: (updated: AnalysisResult) => void }) {
@@ -58,7 +59,8 @@ export function PlaceAdjust({ jobId, places, onDone }: { jobId: string; places: 
                 className="ml-auto text-cv-sub hover:text-cv-text disabled:opacity-40"><X size={18} /></button>
             </div>
             <div className="p-4">
-              <PlaceMarker source={getDownloadUrl(jobId, 'original')} drafts={drafts} onChange={setDrafts} />
+              <PlaceMarker source={getDownloadUrl(jobId, 'original')} drafts={drafts} onChange={setDrafts}
+                depth={places.find(p => p.auto_front)?.auto_front ?? DEFAULT_FRONT_DEPTH} />
             </div>
             <div className="px-5 py-4 flex items-center justify-end gap-3 border-t border-cv-border">
               {error && <p className="mr-auto text-sm text-cv-red">{error}</p>}
