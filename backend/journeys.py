@@ -77,6 +77,7 @@ def summarize(events: List[dict], front: List[dict], places: List[dict]) -> dict
     #   again. While someone who went in is still shown inside, that sighting is taken to be them.
     present = {n: set() for n in names}
     left_unseen = {n: set() for n in names}
+    found_again_out = {n: 0 for n in names}   # the way out of someone who went in, was lost inside and found again
     for n in names:
         open_in, ever_in, absorbed = set(), set(), set()
         for e in sorted(by_place[n], key=lambda e: (e["time_s"], e["person_id"])):
@@ -93,6 +94,10 @@ def summarize(events: List[dict], front: List[dict], places: List[dict]) -> dict
                     present[n].add(who)
             elif e["event"] == "left" and who not in absorbed:
                 left_unseen[n].add(who)
+            elif e["event"] == "left":
+                found_again_out[n] += 1
+                if open_in:
+                    open_in.discard(min(open_in))   # one of the people shown inside has gone out
 
     rows = []
     for n in names:
@@ -104,7 +109,7 @@ def summarize(events: List[dict], front: List[dict], places: List[dict]) -> dict
             "entered": len(entered[n]),
             "entries": entries,
             "reentries": entries - len(entered[n]),
-            "exits": sum(1 for e in evs if e["event"] == "exit"),
+            "exits": sum(1 for e in evs if e["event"] == "exit") + found_again_out[n],
             "peeks": sum(1 for e in evs if e["event"] == "peek"),
             "shorts": sum(1 for e in evs if e["event"] == "short"),
             "avg_inside_s": round(mean(times), 1) if times else None,
