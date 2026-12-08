@@ -70,6 +70,26 @@ def summarize(events: List[dict], front: List[dict], places: List[dict]) -> dict
     stopped = {n: {e["person_id"] for e in by_place[n] if e["event"] == "stop"} for n in names}
     in_front = {n: {r["person_id"] for r in front if r["place"] == n} for n in names}
     interested = {n: entered[n] | stopped[n] for n in names}
+    # Already in the shop when first seen, and left without an entry. A person the tracker lost inside the shop and
+    # picked up again later is not new: while someone who went in is still shown inside, a fresh sighting inside
+    # is taken to be them (and its way out is their exit, not a departure of someone unseen).
+    present = {n: set() for n in names}
+    left_unseen = {n: set() for n in names}
+    for n in names:
+        open_in, absorbed = set(), set()
+        for e in sorted(by_place[n], key=lambda e: (e["time_s"], e["person_id"])):
+            who = e["person_id"]
+            if e["event"] == "enter":
+                open_in.add(who)
+            elif e["event"] == "exit":
+                open_in.discard(who)
+            elif e["event"] == "inside":
+                if open_in:
+                    absorbed.add(who)
+                else:
+                    present[n].add(who)
+            elif e["event"] == "left" and who not in absorbed:
+                left_unseen[n].add(who)
 
     rows = []
     for n in names:
@@ -91,6 +111,10 @@ def summarize(events: List[dict], front: List[dict], places: List[dict]) -> dict
             # attention: stopped in front of the shop and never went in. Each person counts once per shop
             "attention": len(stopped[n] - entered[n]) if has_front[n] else None,
             "attention_ids": sorted(stopped[n] - entered[n]),
+            "already_inside": len(present[n]),
+            "already_inside_ids": sorted(present[n]),
+            "left_no_entry": len(left_unseen[n]),
+            "left_no_entry_ids": sorted(left_unseen[n]),
             "entered_ids": sorted(entered[n]),
             "stopped_ids": sorted(stopped[n]),
         })

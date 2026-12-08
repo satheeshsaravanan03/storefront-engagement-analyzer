@@ -17,14 +17,25 @@ const nameOf = (result: PlacesResult) => {
 
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
-/* People still inside: a confirmed entry with no later confirmed exit. Peeks and short visits are not entries. */
+/* People still inside: a confirmed entry (or someone first seen inside) with no later exit. Peeks and short visits are
+   not entries. A sighting inside while an entered person is still shown inside is taken to be that person, which the
+   tracker lost and found again, as in the backend's summary. */
 function insideNow(events: PlaceEvent[]): Record<string, number> {
   const open = new Map<string, Set<number>>();
+  const absorbed = new Set<string>();
   for (const e of [...events].sort((a, b) => a.time_s - b.time_s || a.person_id - b.person_id)) {
-    if (e.event !== 'enter' && e.event !== 'exit') continue;
+    if (!['enter', 'exit', 'inside', 'left'].includes(e.event)) continue;
     const who = open.get(e.place) ?? new Set<number>();
+    const key = `${e.place}|${e.person_id}`;
     if (e.event === 'enter') who.add(e.person_id);
-    else who.delete(e.person_id);
+    else if (e.event === 'exit') who.delete(e.person_id);
+    else if (e.event === 'inside') {
+      if (who.size > 0) absorbed.add(key);
+      else who.add(e.person_id);
+    } else if (absorbed.has(key)) {
+      const first = who.values().next();
+      if (!first.done) who.delete(first.value);
+    } else who.delete(e.person_id);
     open.set(e.place, who);
   }
   return Object.fromEntries([...open].map(([shop, who]) => [shop, who.size]));
@@ -39,8 +50,10 @@ export function ShopCards({ rows, inside }: { rows: PlaceRow[]; inside?: Record<
           ['Entries', r.reentries ? `${r.entries} (${r.reentries} came back)` : r.entries],
           ['Exits seen', r.exits],
           ...(inside ? [['Inside now', inside[r.name] ?? 0] as [string, number]] : []),
-          ['Peeked in, not counted', r.peeks],
-          ['Short visit, not counted', r.shorts ?? 0],
+          // A peek (in and straight back out) and a short visit (left the shop area soon) are shown as one number
+          ['Brief visit, not counted', r.peeks + (r.shorts ?? 0)],
+          // Seen inside the shop without being seen coming in, and the same people going out (older results: left out)
+          ...(r.already_inside != null ? [['Already inside', r.already_inside], ['Left, no entry seen', r.left_no_entry ?? 0]] as [string, number][] : []),
           // Stopped in the zone outside the door and never went in (an old result has no zone: left out)
           ...(r.attention != null ? [["Attention (stopped, didn't enter)", r.attention] as [string, number]] : []),
           // Front-area values: only shown while the Front button is (SHOW_FRONT in PlaceMarker)
@@ -192,6 +205,9 @@ function JourneyList({ paths, order, name }: { paths: VisitorPath[]; order: stri
   );
 }
 
+/* The flow diagram above the shop-to-shop paths is hidden for now; true shows it again. The path list stays. */
+const SHOW_FLOW_DIAGRAM = false;
+
 function MovementSection({ result }: { result: PlacesResult }) {
   const order = result.metrics.places.map(place => place.name);
   const { flows, paths } = movementOf(result.metrics.journeys);
@@ -205,11 +221,7 @@ function MovementSection({ result }: { result: PlacesResult }) {
         <p className="px-5 py-6 text-center text-cv-sub text-sm">No shop visits yet.</p>
       ) : (
         <>
-          {flows.length === 0 ? (
-            <p className="px-5 py-6 text-center text-cv-sub text-sm">No one has gone from one shop to another yet.</p>
-          ) : (
-            <SankeyDiagram flows={flows} order={order} />
-          )}
+          {SHOW_FLOW_DIAGRAM && flows.length > 0 && <SankeyDiagram flows={flows} order={order} />}
           <JourneyList paths={paths} order={order} name={name} />
         </>
       )}

@@ -652,6 +652,29 @@ def events_while_running(events: List[dict], tracks: dict, fps: float, now_fid: 
     return kept
 
 
+def _seen_inside(pts: list, shop: dict, crossings: list, fps: float, stay_sec: float):
+    """
+    A track that begins inside the shop polygon, away from the door, and stays there for `stay_sec`: someone who
+    was already in the shop and was not seen coming in. None when the track does not look like that. Needs a
+    shop polygon, and the track must not go in through the door before it is first seen inside.
+    """
+    interior = shop.get("interior") or []
+    if not interior or len(pts) < INTERIOR_LEAVE_OBS or (crossings and crossings[0]["dir"] != "out"):
+        return None
+    head = pts[:INTERIOR_LEAVE_OBS]
+    if not all(point_in_polygon(interior, (p[1], p[2])) for p in head):
+        return None
+    fid, x, y, _, body = pts[0]
+    if _distance_to_segment(shop["a"], shop["b"], (x, y)) < DOOR_ZONE_BODY * 0.5 * body:
+        return None            # first seen at the door: that is someone coming in, not someone already inside
+    stop = crossings[0]["i0"] + 1 if crossings else len(pts)
+    until = crossings[0]["fid"] if crossings else None
+    seconds, _, _ = _interior_occupancy(pts, 0, stop, interior, fps, fid, until)
+    if seconds < stay_sec:
+        return None
+    return {"time_s": round(fid / fps, 2), "frame": int(round(fid)), "duration_s": None, "feet_estimated": False}
+
+
 def shop_events(pts: list, shop: dict, fps: float, stay_sec: float, last_fid: float, frame: tuple) -> List[dict]:
     """
     Enter, peek, short and exit events of one track at one shop. frame is (width, height) in pixels.
@@ -669,6 +692,9 @@ def shop_events(pts: list, shop: dict, fps: float, stay_sec: float, last_fid: fl
     skip_out = False   # the way back out of an inward crossing that did not count
     interior = shop.get("interior") or []
     entered = False    # a confirmed entry on this track; a polygon exit needs one
+    present = _seen_inside(pts, shop, crossings, fps, stay_sec)
+    if present:
+        out.append({**present, "event": "inside", "reason": "seen inside", "confidence": 1.0})
     for n, c in enumerate(crossings):
         cos = _heading(pts, c["i0"], c["i1"], shop["inward"])
         age = (c["fid"] - first_fid) / fps
@@ -679,6 +705,10 @@ def shop_events(pts: list, shop: dict, fps: float, stay_sec: float, last_fid: fl
                 skip_out = False
             elif cos <= -ENTRY_COS and (not interior or entered):
                 out.append({**ev, "event": "exit", "reason": "",
+                            "confidence": _confidence(c["estimated"], "", age, c["weak"])})
+            elif cos <= -ENTRY_COS and present and n == 0:
+                # was in the shop from the start: the way out is a departure, but not an exit of an entry
+                out.append({**ev, "event": "left", "reason": "seen inside",
                             "confidence": _confidence(c["estimated"], "", age, c["weak"])})
             continue
 

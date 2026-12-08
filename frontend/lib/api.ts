@@ -35,7 +35,7 @@ export interface Place {
   auto_front?: number;    // results only: the attention zone depth (door lengths) the analysis used for this shop
 }
 
-export type PlaceEventKind = 'enter' | 'exit' | 'peek' | 'short' | 'stop';
+export type PlaceEventKind = 'enter' | 'exit' | 'peek' | 'short' | 'stop' | 'inside' | 'left';
 
 export interface PlaceEvent {
   person_id: number;
@@ -66,6 +66,10 @@ export interface PlaceRow {
   passed: number | null;
   attention?: number | null;   // stopped in front and never went in; null when the shop has no front strip
   attention_ids?: number[];
+  already_inside?: number;     // seen inside the shop without being seen coming in
+  already_inside_ids?: number[];
+  left_no_entry?: number;      // went out through the door with no entry seen
+  left_no_entry_ids?: number[];
   entered_ids: number[];
   stopped_ids: number[];
 }

@@ -456,7 +456,8 @@ def test_a_bowtie_shop_area_is_rejected():
 
 def test_standing_inside_the_polygon_without_a_crossing_is_not_an_entry():
     s = shop_with(interior=FLOOR)
-    assert events(pts_from([(700, 550)] * 40), s) == []
+    # not an entry; since people already inside are now reported, it is an "inside" sighting and nothing else
+    assert kinds(events(pts_from([(700, 550)] * 40), s)) == ["inside"]
 
 
 def test_crossing_in_and_staying_in_the_polygon_is_an_entry():

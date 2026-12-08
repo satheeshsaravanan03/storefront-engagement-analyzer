@@ -226,3 +226,36 @@ def test_ordinary_walking_is_untouched():
     import places
     obs = [(i, 100 + i * 2, 80, 120 + i * 2, 130) for i in range(0, 60, 2)]
     assert places.drop_hijacks(obs, 25.0) == obs
+
+
+# ── people already inside, and people who leave without a seen entry ──
+SHOP = {"name": "S", "door": [[0.2, 0.5], [0.6, 0.5]], "inside": [0.4, 0.2],
+        "interior": [[0.2, 0.1], [0.6, 0.1], [0.6, 0.5], [0.2, 0.5]]}
+
+
+def _events(tracks, fps=10.0, last=200):
+    shops = places.parse_places([SHOP], 0.5)
+    res = places.analyze(tracks, {}, shops, 1000, 1000, fps, last, 0.5, 3.0)
+    return res["events"], journeys.summarize(res["events"], res["front"], shops)["places"][0]
+
+
+def test_someone_already_inside_is_counted_once_and_not_as_entered():
+    still = [(i, 380, 300, 420, 380) for i in range(0, 100, 2)]
+    evs, row = _events({1: still})
+    assert [e["event"] for e in evs] == ["inside"]
+    assert row["already_inside"] == 1 and row["entered"] == 0 and row["exits"] == 0
+
+
+def test_someone_who_walks_out_without_an_entry_is_a_departure_not_an_exit():
+    walk = [(i, 400, 380 + 4 * i, 440, 470 + 4 * i) for i in range(0, 30)]     # inside, then down through the door
+    walk = [(i, 400, 330 + 6 * i, 440, 410 + 6 * i) for i in range(0, 30)]
+    evs, row = _events({1: walk})
+    kinds = [e["event"] for e in evs]
+    assert "inside" in kinds and "left" in kinds and "exit" not in kinds
+    assert row["already_inside"] == 1 and row["left_no_entry"] == 1 and row["exits"] == 0
+
+
+def test_someone_first_seen_at_the_door_is_not_already_inside():
+    door = [(i, 400, 420 + i // 4, 440, 495 + i // 4) for i in range(0, 40, 2)]
+    evs, row = _events({1: door})
+    assert row["already_inside"] == 0

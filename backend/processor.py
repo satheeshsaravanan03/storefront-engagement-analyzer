@@ -641,7 +641,8 @@ MALL_VIDEO_WIDTH = 1280   # the annotated video is scaled down to this width
 BADGE_SEC = 2.0           # how long an event badge stays on the annotated video
 
 EVENT_COLORS = {"enter": (0, 200, 0), "exit": (0, 140, 255), "peek": (170, 170, 170),
-                "short": (140, 140, 150), "stop": (0, 215, 255)}
+                "short": (140, 140, 150), "stop": (0, 215, 255),
+                "inside": (200, 160, 60), "left": (60, 160, 200)}
 EVENT_FIELDS = ["person_id", "track_id", "event", "place", "time_s", "frame", "duration_s",
                 "confidence", "feet_estimated", "reason", "left_s", "inside_s"]
 
