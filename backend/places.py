@@ -887,6 +887,21 @@ def is_fixture(obs: list, fps: float, last_fid: float) -> bool:
     return moved < STATIC_MOVE * height
 
 
+def _one_shop_for_who_came_out(events: List[dict], pts: list, shops: List[dict]) -> List[dict]:
+    """
+    Someone who comes out of a door can show up at two neighbouring shops when their doors meet. A person comes out
+    of one shop only: the one whose door they were first seen nearest to. The others' sightings are dropped.
+    """
+    came_out = [e for e in events if e["event"] in ("inside", "left") and e.get("reason") == "came out of the door"]
+    places = {e["place"] for e in came_out}
+    if len(places) < 2:
+        return events
+    x, y = pts[0][1], pts[0][2]
+    near = {s["name"]: _distance_to_segment(s["a"], s["b"], (x, y)) for s in shops if s["name"] in places}
+    keep = min(near, key=near.get)
+    return [e for e in events if e not in came_out or e["place"] == keep]
+
+
 def analyze(tracks: Dict[int, list], person_of: Dict[int, int], places: List[dict], frame_w: int, frame_h: int,
             fps: float, last_fid: float, stay_sec: float = 2.5, stop_sec: float = 3.0) -> dict:
     """
@@ -909,9 +924,12 @@ def analyze(tracks: Dict[int, list], person_of: Dict[int, int], places: List[dic
         pid = person_of.get(tid, tid)
         total += len(pts)
         estimated += sum(1 for p in pts if p[3])
+        mine = []
         for shop in shops:
             for ev in shop_events(pts, shop, fps, stay_sec, last_fid, (frame_w, frame_h)):
-                events.append({"person_id": pid, "track_id": tid, "place": shop["name"], **ev})
+                mine.append({"person_id": pid, "track_id": tid, "place": shop["name"], **ev})
+        events.extend(_one_shop_for_who_came_out(mine, pts, shops))
+        for shop in shops:
             st = front_stats(pts, shop, fps)
             if st:
                 # time in the area adds up over a person's tracks; standing still is the longest single stretch

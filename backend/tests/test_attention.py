@@ -259,3 +259,15 @@ def test_someone_first_seen_at_the_door_is_not_already_inside():
     door = [(i, 400, 420 + i // 4, 440, 495 + i // 4) for i in range(0, 40, 2)]
     evs, row = _events({1: door})
     assert row["already_inside"] == 0
+
+
+def test_someone_coming_out_between_two_doors_is_counted_at_one_shop_only():
+    left = {"name": "L", "door": [[0.1, 0.5], [0.5, 0.5]], "inside": [0.3, 0.2]}
+    right = {"name": "R", "door": [[0.52, 0.5], [0.9, 0.5]], "inside": [0.7, 0.2]}
+    shops = places.to_pixels(places.parse_places([left, right], 0.5), 1000, 1000)
+    pts = [(0, 540.0, 480.0, False, 80.0)]            # first seen just right of where the doors meet
+    ev = lambda kind, place: {"event": kind, "place": place, "reason": "came out of the door", "person_id": 1}
+    other = {"event": "enter", "place": "L", "reason": "stay", "person_id": 1}
+    mine = [ev("inside", "L"), ev("inside", "R"), ev("left", "L"), ev("left", "R"), other]
+    kept = places._one_shop_for_who_came_out(mine, pts, shops)
+    assert [(e["event"], e["place"]) for e in kept] == [("inside", "R"), ("left", "R"), ("enter", "L")]
