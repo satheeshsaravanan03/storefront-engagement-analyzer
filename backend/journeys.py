@@ -70,21 +70,24 @@ def summarize(events: List[dict], front: List[dict], places: List[dict]) -> dict
     stopped = {n: {e["person_id"] for e in by_place[n] if e["event"] == "stop"} for n in names}
     in_front = {n: {r["person_id"] for r in front if r["place"] == n} for n in names}
     interested = {n: entered[n] | stopped[n] for n in names}
-    # Already in the shop when first seen, and left without an entry. A person the tracker lost inside the shop and
-    # picked up again later is not new: while someone who went in is still shown inside, a fresh sighting inside
-    # is taken to be them (and its way out is their exit, not a departure of someone unseen).
+    # Already in the shop when first seen, and left without an entry.
+    # - Someone first seen coming out of the door is a departure: they were inside before the video, or went in
+    #   earlier under the same id. Only the latter (an entry of that id before) takes them out of the count.
+    # - Someone first seen inside the shop, far from the door, may be a person the tracker lost inside and picked up
+    #   again. While someone who went in is still shown inside, that sighting is taken to be them.
     present = {n: set() for n in names}
     left_unseen = {n: set() for n in names}
     for n in names:
-        open_in, absorbed = set(), set()
+        open_in, ever_in, absorbed = set(), set(), set()
         for e in sorted(by_place[n], key=lambda e: (e["time_s"], e["person_id"])):
             who = e["person_id"]
             if e["event"] == "enter":
                 open_in.add(who)
+                ever_in.add(who)
             elif e["event"] == "exit":
                 open_in.discard(who)
             elif e["event"] == "inside":
-                if open_in:
+                if who in ever_in or (open_in and e.get("reason") != "came out of the door"):
                     absorbed.add(who)
                 else:
                     present[n].add(who)

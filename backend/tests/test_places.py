@@ -365,9 +365,17 @@ def test_vanishing_just_past_the_door_line_is_a_weak_entry(shop):
     assert evs[0]["confidence"] < events(pts_from(walk(380, 600, 550)), shop)[0]["confidence"]
 
 
-def test_ending_on_the_door_line_without_going_past_it_is_not_an_entry(shop):
+def test_ending_on_the_door_line_without_going_past_it_is_not_an_entry_while_still_in_view(shop):
     path = [(x, 550) for x in range(380, 500, 10)] + [(503, 550)]            # stopped at the threshold
-    assert events(pts_from(path), shop) == []
+    pts = pts_from(path)
+    assert events(pts, shop, last_fid=pts[-1][0]) == []                      # still in view when the video ends
+
+
+def test_walking_straight_at_the_door_and_vanishing_on_the_line_is_an_entry(shop):
+    # automatic glass doors hide people at the threshold: the track ends on the line, well before the video does
+    path = [(x, 550) for x in range(380, 500, 10)] + [(503, 550)]
+    evs = events(pts_from(path), shop)
+    assert kinds(evs) == ["enter"] and evs[0]["reason"] == "vanish"
 
 
 def test_an_unfinished_video_does_not_count_an_ending_that_has_not_happened(shop):

@@ -64,6 +64,7 @@ EDGE_BODY = 0.25          # ...and not within this many body heights of the fram
 APPROACH_BANDS = 2.0      # a track that ends heading at the door counts as going in if it ends this many bands short of the line
 APPROACH_MOVE = 0.15      # ...having walked at least this share of its height in its last observations
 APPROACH_COS = 0.8        # ...and straight toward the pin
+APPROACH_LONG_OBS = 25    # a person who slows at the door is judged over this many observations as well
 VANISH_GAP_SEC = 0.5      # a track that ends this long before the video does has vanished
 SLOW_SPEED = 0.3          # body heights per second; below this a person is standing, not walking
 # Someone walking straight toward or away from the camera barely moves in the picture, so the test above takes them
@@ -429,7 +430,7 @@ def track_feet(obs: list, model: Optional[HeightModel], frame_h: float) -> list:
 
 
 # ── Door line ─────────────────────────────────────────────────
-def door_crossings(pts: list, shop: dict) -> List[dict]:
+def door_crossings(pts: list, shop: dict, vanished: bool = False) -> List[dict]:
     """
     Times the feet of one track cross a shop's door line:
     [{"dir": "in"|"out", "fid", "i0", "i1", "estimated", "weak"}] (i0: last observation on the old side,
@@ -440,7 +441,9 @@ def door_crossings(pts: list, shop: dict) -> List[dict]:
     People often appear at, or vanish into, a doorway where the shop hides them, so three cases count on less
     evidence. A track that starts on the door line is taken as coming out of the shop. A track that ends with
     its feet clearly past the line, or that ends close to the line after walking straight at it, is taken as
-    having crossed; that crossing is marked weak (a lower confidence).
+    having crossed; that crossing is marked weak (a lower confidence). `vanished` says the track ended well before
+    the video did: only then does a track that ends on the line, or just past it, count as having crossed (someone
+    who stops at the threshold and stays in view has not gone through).
     """
     a, b, sign = shop["a"], shop["b"], shop["sign"]
     bufs = [max(BAND_BODY * p[4], MIN_BUFFER_PX) for p in pts]
@@ -489,21 +492,38 @@ def door_crossings(pts: list, shop: dict) -> List[dict]:
     if state is not None and on_door[-1] and end is not None and end != state:
         # a clear step to the new side that never held for CONFIRM_OBS dates the crossing, not the end of the track
         out.append(crossing(last_old, cand_first if cand == end else len(pts) - 1, end, len(pts) - 1, weak=True))
-    elif state == "out" and _approaching(pts, ds, bufs, shop, on_door):
+    elif state == "out" and _approaching(pts, ds, bufs, shop, on_door, vanished):
         out.append(crossing(last_old, len(pts) - 1, "in", len(pts) - 1, weak=True))
+    elif state == "in" and not on_line and vanished and _leaving(pts, ds, bufs, shop, on_door):
+        out.append(crossing(last_old, len(pts) - 1, "out", len(pts) - 1, weak=True))
     return out
 
 
-def _approaching(pts: list, ds: list, bufs: list, shop: dict, on_door: list) -> bool:
-    """A track that ends a little short of the line after walking straight at it: the door hides the person
-    before the feet reach the line."""
+def _leaving(pts: list, ds: list, bufs: list, shop: dict, on_door: list) -> bool:
+    """A track seen inside that walks straight out and ends on the line, or not yet clearly past it."""
     n = len(pts)
-    if n < 3 or not on_door[-1] or not -APPROACH_BANDS * bufs[-1] <= ds[-1] < 0:
+    if n < 3 or not on_door[-1] or not -END_MARGIN * bufs[-1] < ds[-1] <= APPROACH_BANDS * bufs[-1]:
         return False
     first = pts[max(0, n - 8)]
     dx, dy = pts[-1][1] - first[1], pts[-1][2] - first[2]
     moved = math.hypot(dx, dy)
-    return moved >= APPROACH_MOVE * pts[-1][4] and (dx * shop["inward"][0] + dy * shop["inward"][1]) / moved >= APPROACH_COS
+    return moved >= APPROACH_MOVE * pts[-1][4] and (dx * shop["inward"][0] + dy * shop["inward"][1]) / moved <= -APPROACH_COS
+
+
+def _approaching(pts: list, ds: list, bufs: list, shop: dict, on_door: list, vanished: bool = False) -> bool:
+    """A track that ends a little short of the line, on it, or not yet clearly past it, after walking straight at
+    it: the door hides the person before the feet are clearly across."""
+    n = len(pts)
+    if n < 3 or not on_door[-1] or not -APPROACH_BANDS * bufs[-1] <= ds[-1] < (END_MARGIN * bufs[-1] if vanished else 0):
+        return False
+    # over the last few observations, or over the last second or two for someone who slows at the door as it opens
+    for back in (8, APPROACH_LONG_OBS):
+        first = pts[max(0, n - back)]
+        dx, dy = pts[-1][1] - first[1], pts[-1][2] - first[2]
+        moved = math.hypot(dx, dy)
+        if moved >= APPROACH_MOVE * pts[-1][4] and (dx * shop["inward"][0] + dy * shop["inward"][1]) / moved >= APPROACH_COS:
+            return True
+    return False
 
 
 def _confidence(estimated: bool, reason: str, age_sec: float, weak: bool = False) -> float:
@@ -687,14 +707,21 @@ def shop_events(pts: list, shop: dict, fps: float, stay_sec: float, last_fid: fl
     crossing; `left_s` on the entry is the last sample inside the polygon.
     """
     out = []
-    crossings = door_crossings(pts, shop)
     first_fid, end_fid = pts[0][0], pts[-1][0]
+    crossings = door_crossings(pts, shop, last_fid - end_fid >= VANISH_GAP_SEC * fps)
     skip_out = False   # the way back out of an inward crossing that did not count
     interior = shop.get("interior") or []
     entered = False    # a confirmed entry on this track; a polygon exit needs one
     present = _seen_inside(pts, shop, crossings, fps, stay_sec)
+    reason_in = "seen inside"
+    if not present and interior and crossings and crossings[0]["dir"] == "out":
+        fid0, x0, y0, _, body0 = pts[0]
+        if _distance_to_segment(shop["a"], shop["b"], (x0, y0)) <= DOOR_ZONE_BODY * body0:
+            # first seen at the door and then walking out: they came out of the shop
+            present = {"time_s": round(fid0 / fps, 2), "frame": int(round(fid0)), "duration_s": None, "feet_estimated": False}
+            reason_in = "came out of the door"
     if present:
-        out.append({**present, "event": "inside", "reason": "seen inside", "confidence": 1.0})
+        out.append({**present, "event": "inside", "reason": reason_in, "confidence": 1.0})
     for n, c in enumerate(crossings):
         cos = _heading(pts, c["i0"], c["i1"], shop["inward"])
         age = (c["fid"] - first_fid) / fps
@@ -708,7 +735,7 @@ def shop_events(pts: list, shop: dict, fps: float, stay_sec: float, last_fid: fl
                             "confidence": _confidence(c["estimated"], "", age, c["weak"])})
             elif cos <= -ENTRY_COS and present and n == 0:
                 # was in the shop from the start: the way out is a departure, but not an exit of an entry
-                out.append({**ev, "event": "left", "reason": "seen inside",
+                out.append({**ev, "event": "left", "reason": reason_in,
                             "confidence": _confidence(c["estimated"], "", age, c["weak"])})
             continue
 
