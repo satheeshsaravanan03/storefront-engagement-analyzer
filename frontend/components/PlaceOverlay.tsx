@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Eye, EyeOff, Loader2, Play, Tag } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, Loader2, Maximize2, Minimize2, Play, Tag } from 'lucide-react';
 import clsx from 'clsx';
 import type { Place } from '@/lib/api';
 import { PlaceMarks } from '@/components/PlaceMarks';
@@ -27,6 +27,23 @@ export function PlaceOverlay({ src, places }: { src: string; places: Place[] }) 
   }, []);
 
   useEffect(() => { setLoaded(false); setError(false); setRect(null); }, [src]);
+
+  // Full screen is asked for on the box that holds the video AND the marks drawn over it. The player's own
+  // full-screen button would enlarge the bare video and leave the marks behind, so it is turned off.
+  const [isFull, setIsFull] = useState(false);
+  useEffect(() => {
+    const onChange = () => setIsFull(document.fullscreenElement === wrapRef.current);
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+  const toggleFull = () => {
+    const box = wrapRef.current;
+    if (!box) return;
+    if (document.fullscreenElement) { void document.exitFullscreen(); return; }
+    if (box.requestFullscreen) { box.requestFullscreen().catch(() => {}); return; }
+    // a browser without full screen for page elements (iPhone): the bare video is the best it can do
+    (videoRef.current as HTMLVideoElement & { webkitEnterFullscreen?: () => void } | null)?.webkitEnterFullscreen?.();
+  };
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -67,7 +84,16 @@ export function PlaceOverlay({ src, places }: { src: string; places: Place[] }) 
             </a>
           </div>
         )}
+        {loaded && !error && (
+          <button type="button" onClick={toggleFull}
+            aria-label={isFull ? 'Exit full screen' : 'Full screen with shop marks'}
+            title={isFull ? 'Exit full screen (Esc)' : 'Full screen with shop marks'}
+            className="absolute top-3 right-3 z-10 flex items-center gap-1.5 rounded-lg bg-black/60 hover:bg-black/80 text-white text-xs font-medium px-2.5 py-1.5 backdrop-blur transition-colors">
+            {isFull ? <Minimize2 size={14} /> : <Maximize2 size={14} />} {isFull ? 'Exit' : 'Full screen'}
+          </button>
+        )}
         <video ref={videoRef} src={src} controls playsInline preload="metadata"
+          controlsList="nofullscreen" disablePictureInPicture
           className="w-full h-full object-contain" style={{ display: error ? 'none' : 'block' }}
           onLoadedMetadata={measure} onLoadedData={() => { measure(); setLoaded(true); }} onError={() => setError(true)} />
         {rect && shops && (

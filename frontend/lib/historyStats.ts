@@ -7,12 +7,14 @@ export interface HistoryStat {
 }
 
 const isMall = (job: JobSummary) => job.mode === 'places';
+const isStalls = (job: JobSummary) => job.mode === 'stalls';   // open stalls: counted on their own, never as stand viewers
+const browsedLabel = (n: number) => `${n} ${n === 1 ? 'person' : 'people'} browsed`;
 
 /* Stand videos keep their own viewer and engagement totals.
    Mall videos add unique visitor identities, never shop entries and never a 0% engagement rate. */
 export function historyStats(jobs: JobSummary[]): HistoryStat[] {
   const done = jobs.filter(job => job.status === 'done');
-  const stand = done.filter(job => !isMall(job));
+  const stand = done.filter(job => !isMall(job) && !isStalls(job));
   const mall = done.filter(isMall);
   const standViewers = stand.reduce((sum, job) => sum + job.viewers, 0);
   const engaged = stand.reduce((sum, job) => sum + job.engaged + job.strong, 0);
@@ -73,6 +75,12 @@ const viewerLabel = (n: number) => `${n} ${n === 1 ? 'viewer' : 'viewers'}`;
 
 /* The line under the file name. Mall uses people who entered at least one shop, not shop entries added together. */
 export function rowSummary(job: JobSummary): RowSummary {
+  if (isStalls(job)) {
+    const type = 'Open Stalls';
+    if (job.status === 'error') return { type, count: '' };
+    if (job.status !== 'done' || typeof job.browsers !== 'number') return { type, count: 'Waiting for results' };
+    return { type, count: browsedLabel(job.browsers) };
+  }
   const mall = isMall(job);
   const type = mall ? 'Mall Footfall' : 'Stand Attention';
   if (job.status === 'error') return { type, count: '' };
@@ -96,6 +104,7 @@ export function keepLiveSnapshot(previous: AnalysisResult | null, update: Analys
 /* The people column: display viewers for a stand video, unique visitors for a mall video. */
 export function rowPeople(job: JobSummary): string {
   if (job.status !== 'done') return '—';
+  if (isStalls(job)) return typeof job.stall_people === 'number' ? String(job.stall_people) : '—';
   if (isMall(job)) return typeof job.visitor_count === 'number' ? String(job.visitor_count) : '—';
   return String(job.viewers);
 }
@@ -103,6 +112,7 @@ export function rowPeople(job: JobSummary): string {
 /* Stand rows keep the engagement bar. Mall rows show how many people entered a shop. */
 export function rowResult(job: JobSummary): { bar: number | null; text: string } {
   if (job.status !== 'done') return { bar: null, text: '—' };
+  if (isStalls(job)) return { bar: null, text: typeof job.browsers === 'number' ? `${job.browsers} browsed` : '—' };
   if (isMall(job)) {
     return { bar: null, text: typeof job.entered === 'number' ? `${job.entered} entered` : '—' };
   }

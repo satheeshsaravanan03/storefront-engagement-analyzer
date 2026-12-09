@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle, ArrowLeftRight, Check, DoorOpen, Footprints, Loader2, MapPin, Maximize2, Pentagon, Plus, Trash2, Undo2, ZoomIn, ZoomOut,
+  AlertTriangle, ArrowLeftRight, Check, DoorOpen, Footprints, Loader2, MapPin, Maximize2, Minimize2, Pentagon, Plus, Trash2, Undo2, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import clsx from 'clsx';
 import type { Place, Point } from '@/lib/api';
@@ -166,6 +166,15 @@ export function PlaceMarker({ source, drafts, onChange, depth, busy = null, rese
   const [tool, setTool] = useState<Tool>(() => nextStep(drafts[0]));   // the marks outlive this component
   const [canUndo, setCanUndo] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [full, setFull] = useState(false);                         // the editor fills the whole screen
+
+  // While full screen the page behind does not scroll
+  useEffect(() => {
+    if (!full) return;
+    const before = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = before; };
+  }, [full]);
 
   useEffect(() => {
     const u = typeof source === 'string' ? source : URL.createObjectURL(source);
@@ -345,6 +354,7 @@ export function PlaceMarker({ source, drafts, onChange, depth, busy = null, rese
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
     else if ((e.key === 'Escape' || e.key === 'Enter') && tool) { e.preventDefault(); setTool(null); }
+    else if (e.key === 'Escape' && full) { e.preventDefault(); setFull(false); }   // Esc: stop drawing first, then leave full screen
     else if (e.key === '1') selectTool('door');
     else if (e.key === '2' && drafts[active]?.door.length === 2) selectTool('inside');
     else if (e.key === '3') selectTool('front');
@@ -423,7 +433,8 @@ export function PlaceMarker({ source, drafts, onChange, depth, busy = null, rese
   };
 
   return (
-    <div className="glow-border bg-cv-card rounded-2xl overflow-hidden relative" aria-busy={locked}>
+    <div className={clsx('bg-cv-card',
+        full ? 'fixed inset-0 z-[100] overflow-y-auto' : 'glow-border rounded-2xl overflow-hidden relative')} aria-busy={locked}>
       {busy !== null && (
         <div role="status" aria-live="polite"
           className="absolute inset-0 z-20 flex items-center justify-center gap-2 bg-cv-card/70 backdrop-blur-[1px] text-cv-text text-sm font-medium">
@@ -503,8 +514,12 @@ export function PlaceMarker({ source, drafts, onChange, depth, busy = null, rese
       {/* the picture */}
       <div ref={wrapRef} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
         onPointerLeave={() => setCursor(null)} onPointerCancel={onPointerEnd}
-        className={clsx('relative bg-black overflow-hidden touch-none select-none', tool ? 'cursor-crosshair' : 'cursor-grab')}
-        style={box > 0 && frameNo > 0 ? { height } : { aspectRatio: '16/9' }}>
+        className={clsx('relative bg-black overflow-hidden touch-none select-none', tool ? 'cursor-crosshair' : 'cursor-grab', full && 'mx-auto')}
+        style={{
+          ...(box > 0 && frameNo > 0 ? { height } : { aspectRatio: '16/9' }),
+          // full screen: as wide as fits, leaving room for the buttons above and the frame slider below
+          ...(full ? { maxWidth: `calc((100vh - 190px) * ${size.w / size.h})` } : {}),
+        }}>
         {frameNo > 0 && (
           <div className="absolute left-0 top-0"
             style={{ width: box, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, transformOrigin: '0 0' }}>
@@ -541,9 +556,15 @@ export function PlaceMarker({ source, drafts, onChange, depth, busy = null, rese
             <div className="absolute top-3 right-3 flex items-center gap-0.5 rounded-xl bg-cv-card/90 backdrop-blur px-1 py-1 shadow-sm"
               onPointerDown={e => e.stopPropagation()} onPointerUp={e => e.stopPropagation()}>
               <button className={tb} aria-label="Zoom out" onClick={() => zoomAt(box / 2, height / 2, 1 / 1.5)}><ZoomOut size={15} /></button>
-              <span className="w-10 text-center text-[11px] font-mono text-cv-sub">{Math.round(view.z * 100)}%</span>
+              <button type="button" title="Reset zoom to 100%" aria-label="Reset zoom to 100%" onClick={() => setView({ z: 1, x: 0, y: 0 })}
+                className="w-11 text-center text-[11px] font-mono text-cv-sub hover:text-cv-text hover:bg-cv-black rounded-md py-1 transition-colors">
+                {Math.round(view.z * 100)}%
+              </button>
               <button className={tb} aria-label="Zoom in" onClick={() => zoomAt(box / 2, height / 2, 1.5)}><ZoomIn size={15} /></button>
-              <button className={tb} aria-label="Reset the view" onClick={() => setView({ z: 1, x: 0, y: 0 })}><Maximize2 size={14} /></button>
+              <button className={tb} aria-label={full ? 'Exit full screen' : 'Full screen'} title={full ? 'Exit full screen (Esc)' : 'Full screen'}
+                onClick={() => { setFull(f => !f); setView({ z: 1, x: 0, y: 0 }); }}>
+                {full ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              </button>
               <span className="w-px h-4 bg-cv-border mx-1" />
               <button className={tb} aria-label="Undo" title="Undo (Ctrl+Z)" onClick={undo} disabled={!canUndo}><Undo2 size={15} /></button>
             </div>

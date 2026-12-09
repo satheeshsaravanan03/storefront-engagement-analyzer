@@ -1,12 +1,12 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, SlidersHorizontal, Store, Users } from 'lucide-react';
+import { ArrowRight, Download, FileText, Info, SlidersHorizontal, Store, Users } from 'lucide-react';
 import clsx from 'clsx';
 import { PlaceAdjust } from '@/components/PlaceAdjust';
 import { SHOW_FRONT } from '@/components/PlaceMarker';
 import { SHOP_COLORS } from '@/components/PlaceMarks';
-import type { AnalysisResult, PlaceEvent, PlaceRow, PlacesResult, Visitor, VisitorLink } from '@/lib/api';
+import type { AnalysisResult, PlaceEvent, PlaceEventKind, PlaceRow, PlacesResult, Visitor, VisitorLink } from '@/lib/api';
 import { layoutSankey, movementOf, type Flow, type SankeyLayout, type VisitorPath } from '@/lib/movement';
 
 /* A person is V001 when the video was analysed with visitor ids, and #1 on jobs from before them. */
@@ -16,6 +16,36 @@ const nameOf = (result: PlacesResult) => {
 };
 
 const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+/* The Events list: one row per thing the analysis saw, in time order. */
+const EVENT_LABEL: Record<PlaceEventKind, string> = {
+  enter: 'Entered',
+  exit: 'Exited',
+  peek: 'Peeked in',
+  short: 'Short visit',
+  stop: 'Attention',
+  inside: 'Already inside',
+  left: 'Left',
+};
+const EVENT_BADGE: Record<PlaceEventKind, string> = {
+  enter: 'bg-cv-green/15 text-cv-green',
+  exit: 'bg-cv-amber/15 text-cv-amber',
+  peek: 'bg-cv-border text-cv-sub',
+  short: 'bg-cv-border text-cv-sub',
+  stop: 'bg-cv-cyan/15 text-cv-cyan',
+  inside: 'bg-cv-accent/15 text-cv-accent',
+  left: 'bg-cv-amber/15 text-cv-amber',
+};
+const REASON: Record<string, string> = {
+  stay: 'stayed inside',
+  vanish: 'went out of view',
+  end_of_video: 'video ended first',
+  'back out': 'came straight back out',
+  'left polygon': 'left the shop area',
+  'seen inside': 'first seen inside',
+  'came out of the door': 'came out of the door',
+  'no entry seen': 'no entry seen',
+};
 
 /* People still inside: a confirmed entry (or someone first seen inside) with no later exit. Peeks and short visits are
    not entries. A sighting inside while an entered person is still shown inside is taken to be that person, which the
@@ -41,24 +71,62 @@ function insideNow(events: PlaceEvent[]): Record<string, number> {
   return Object.fromEntries([...open].map(([shop, who]) => [shop, who.size]));
 }
 
+// Brief visit / Already inside / Left, no entry seen: still counted by the backend, hidden in the shop cards for now
+const SHOW_EXTRA_COUNTS = false;
+
+/* A small (i) that explains a value. Shown on hover, and on tap/keyboard focus so it also works on phones. */
+function InfoTip({ text }: { text: string }) {
+  return (
+    <span className="relative inline-flex group align-middle">
+      <button type="button" aria-label={text}
+        className="text-cv-sub/70 hover:text-cv-accent focus:text-cv-accent focus:outline-none rounded-full transition-colors">
+        <Info size={13} />
+      </button>
+      <span role="tooltip"
+        className={clsx(
+          'pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-full mb-2 z-20 w-60 rounded-lg px-3 py-2',
+          'bg-cv-text text-cv-surface text-xs font-sans leading-snug shadow-lg text-left normal-case',
+          'opacity-0 invisible group-hover:opacity-100 group-hover:visible group-focus-within:opacity-100 group-focus-within:visible transition-opacity',
+        )}>
+        {text}
+      </span>
+    </span>
+  );
+}
+
+type CardLine = [label: string, value: string | number, tip: string];
+
 /* One card per shop. `inside` is set on the live screen, where someone can still be in a shop. */
 export function ShopCards({ rows, inside }: { rows: PlaceRow[]; inside?: Record<string, number> }) {
   return (
     <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
       {rows.map(r => {
-        const lines: [string, string | number][] = [
-          ['Entries', r.reentries ? `${r.entries} (${r.reentries} came back)` : r.entries],
-          ['Exits seen', r.exits],
-          ...(inside ? [['Inside now', inside[r.name] ?? 0] as [string, number]] : []),
+        const lines: CardLine[] = [
+          // Entries beyond the first per person; the line is shown only when somebody did come back
+          ...(r.reentries ? [['Came back again', r.reentries,
+            'Extra times someone went in after already visiting this shop. Each visitor is still counted once above.'] as CardLine] : []),
+          // Every exit through the door: people seen going in, and people who came out without being seen going in
+          ['Walked out', r.exits + (r.left_no_entry ?? 0),
+            'People seen leaving the shop through the door, including people who were not seen going in.'],
+          ...(inside ? [['Inside now', inside[r.name] ?? 0, 'People in the shop right now: went in and have not come out yet.'] as CardLine] : []),
           // A peek (in and straight back out) and a short visit (left the shop area soon) are shown as one number
-          ['Brief visit, not counted', r.peeks + (r.shorts ?? 0)],
+          ...(SHOW_EXTRA_COUNTS ? [['Brief visit, not counted', r.peeks + (r.shorts ?? 0),
+            'Stepped in and came straight back out. Not counted as a visitor.'] as CardLine] : []),
           // Seen inside the shop without being seen coming in, and the same people going out (older results: left out)
-          ...(r.already_inside != null ? [['Already inside', r.already_inside], ['Left, no entry seen', r.left_no_entry ?? 0]] as [string, number][] : []),
+          ...(SHOW_EXTRA_COUNTS && r.already_inside != null ? [
+            ['Already inside', r.already_inside, 'Already in the shop when the video started.'],
+            ['Left, no entry seen', r.left_no_entry ?? 0, 'Walked out without having been seen going in.'],
+          ] as CardLine[] : []),
           // Stopped in the zone outside the door and never went in (an old result has no zone: left out)
-          ...(r.attention != null ? [["Attention (stopped, didn't enter)", r.attention] as [string, number]] : []),
+          ...(r.attention != null ? [["Stopped outside, didn't enter", r.attention,
+            'People who stood still near the door, showing interest, but never went in.'] as CardLine] : []),
           // Front-area values: only shown while the Front button is (SHOW_FRONT in PlaceMarker)
-          ...(SHOW_FRONT ? [['Stopped in front', r.stopped ?? 'no front area'], ['Passed by', r.passed ?? 'no front area']] as [string, string | number][] : []),
-          ['Average time inside', r.avg_inside_s != null ? `${r.avg_inside_s}s` : 'not seen'],
+          ...(SHOW_FRONT ? [
+            ['Stopped in front', r.stopped ?? 'no front area', 'Stopped inside the marked front area.'],
+            ['Passed by', r.passed ?? 'no front area', 'Walked through the front area without stopping.'],
+          ] as CardLine[] : []),
+          ['Average time inside', r.avg_inside_s != null ? `${r.avg_inside_s}s` : 'no one seen leaving',
+            'Average time between going in and walking out. Only people seen both entering and leaving are measured.'],
         ];
         return (
           <div key={r.name} className="glow-border bg-cv-card rounded-2xl p-4">
@@ -67,11 +135,14 @@ export function ShopCards({ rows, inside }: { rows: PlaceRow[]; inside?: Record<
               <span className="font-semibold text-cv-text truncate" title={r.name}>{r.name}</span>
             </div>
             <p className="font-display text-4xl text-cv-text">{r.entered}</p>
-            <p className="text-cv-sub text-xs font-mono mt-1 mb-3">people entered</p>
+            <p className="text-cv-sub text-xs font-mono mt-1 mb-3 flex items-center gap-1.5">
+              {r.entered === 1 ? 'visitor' : 'visitors'}
+              <InfoTip text="Different people who went inside this shop. Someone who comes back again is still one visitor." />
+            </p>
             <dl className="space-y-1.5">
-              {lines.map(([k, v]) => (
+              {lines.map(([k, v, tip]) => (
                 <div key={k} className="flex items-center justify-between gap-3 text-xs">
-                  <dt className="text-cv-sub">{k}</dt>
+                  <dt className="text-cv-sub flex items-center gap-1.5">{k}<InfoTip text={tip} /></dt>
                   <dd className="font-mono text-cv-text text-right">{v}</dd>
                 </div>
               ))}
@@ -316,8 +387,70 @@ export function LivePlacesBoard({ live }: { live: PlacesResult }) {
   );
 }
 
+function EventsCard({ result, eventsUrl }: { result: PlacesResult; eventsUrl?: string }) {
+  const name = nameOf(result);
+  const uncertain = new Set((result.visitors ?? []).filter(v => v.uncertain).map(v => v.id));
+  const events = [...result.events].sort((a, b) => a.time_s - b.time_s || a.person_id - b.person_id);
+  return (
+    <div className="glow-border bg-cv-card rounded-2xl overflow-hidden">
+      <div className="px-5 py-3 border-b border-cv-border flex items-center gap-2">
+        <FileText size={15} className="text-cv-cyan" />
+        <span className="font-semibold text-cv-text text-sm">Events</span>
+        {eventsUrl && (
+          <a href={eventsUrl} download
+            className="ml-auto flex items-center gap-1.5 text-cv-accent hover:text-cv-accentL text-xs font-mono transition-colors">
+            <Download size={12} /> place_events.csv
+          </a>
+        )}
+      </div>
+      <div className="max-h-96 overflow-auto">
+        <table className="w-full text-sm">
+          <thead className="sticky top-0 bg-cv-card text-cv-sub text-xs font-mono">
+            <tr className="border-b border-cv-border">
+              <th className="text-right px-5 py-2 font-normal">Time</th>
+              <th className="text-left px-3 py-2 font-normal">Person</th>
+              <th className="text-left px-3 py-2 font-normal">Event</th>
+              <th className="text-left px-3 py-2 font-normal">Shop</th>
+              <th className="text-right px-3 py-2 font-normal">Confidence</th>
+              <th className="text-left px-5 py-2 font-normal">Note</th>
+            </tr>
+          </thead>
+          <tbody>
+            {events.map((e, i) => (
+              <tr key={i} className="border-b border-cv-border/50 text-cv-text">
+                <td className="px-5 py-2 text-right font-mono whitespace-nowrap">{e.time_s.toFixed(1)}s</td>
+                <td className="px-3 py-2 font-mono whitespace-nowrap">
+                  {name(e.person_id)}
+                  {uncertain.has(e.person_id) && (
+                    <span title="This may be the same person as another visitor"
+                      className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-cv-amber/15 text-cv-amber">uncertain</span>
+                  )}
+                </td>
+                <td className="px-3 py-2">
+                  <span className={clsx('text-[11px] font-mono px-2 py-0.5 rounded whitespace-nowrap', EVENT_BADGE[e.event])}>
+                    {EVENT_LABEL[e.event] ?? e.event}
+                  </span>
+                </td>
+                <td className="px-3 py-2">{e.place}</td>
+                <td className={clsx('px-3 py-2 text-right font-mono', e.confidence < 0.7 && 'text-cv-amber')}>{e.confidence.toFixed(2)}</td>
+                <td className="px-5 py-2 text-cv-sub text-xs">
+                  {e.event === 'stop' && e.duration_s != null ? `stood still ${e.duration_s}s` : (REASON[e.reason] ?? e.reason)}
+                  {e.feet_estimated && ' · feet estimated'}
+                </td>
+              </tr>
+            ))}
+            {events.length === 0 && (
+              <tr><td colSpan={6} className="px-5 py-6 text-center text-cv-sub text-xs font-mono">No events recorded</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 /* Everything a mall-places job produced. */
-export function PlaceResults({ result, jobId, canAdjust, onChanged }: {
+export function PlaceResults({ result, eventsUrl, jobId, canAdjust, onChanged }: {
   result: PlacesResult;
   stats?: AnalysisResult['stats'];
   eventsUrl?: string;
@@ -338,6 +471,7 @@ export function PlaceResults({ result, jobId, canAdjust, onChanged }: {
         </div>
       )}
       <PlaceBody result={result} />
+      <EventsCard result={result} eventsUrl={eventsUrl} />
     </div>
   );
 }

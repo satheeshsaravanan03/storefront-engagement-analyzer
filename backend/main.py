@@ -57,6 +57,8 @@ import marks
 import meta
 import places
 import serp
+import stalls
+from stalls_job import process_stalls_job, analyze_stalls_job
 from listing import mall_visitor_count
 
 # ── App setup ─────────────────────────────────────────────────
@@ -162,11 +164,18 @@ async def analyze_video(
         cfg = {}
 
     # Mall places mode: the marked shops are checked before anything is saved
-    mode = "places" if cfg.get("mode") == "places" else "stand"
+    mode = cfg.get("mode") if cfg.get("mode") in ("places", "stalls") else "stand"
     if mode == "places":
         try:
             cfg["front_depth"] = read_setting(cfg, "front_depth", *places.FRONT_DEPTH)
             cfg["places"] = places.parse_places(cfg.get("places"), cfg["front_depth"])
+        except ValueError as e:
+            raise HTTPException(400, detail=str(e))
+    elif mode == "stalls":   # open stalls: their own marks and settings, checked the same way
+        try:
+            cfg["zones"] = stalls.parse_zones(cfg.get("zones"))
+            cfg["view"] = stalls.parse_view(cfg.get("view"))
+            cfg["browse_sec"] = read_setting(cfg, "browse_sec", *stalls.BROWSE_SEC)
         except ValueError as e:
             raise HTTPException(400, detail=str(e))
 
@@ -208,11 +217,12 @@ async def analyze_video(
 async def run_processing(job_id: str, video_path: str, job_dir: Path, config: dict):
     """Run the CV pipeline in a background task."""
     loop = asyncio.get_event_loop()
-    places_mode = config.get("mode") == "places"
+    places_mode = config.get("mode") in ("places", "stalls")   # neither saves face snapshots
+    runner = {"places": process_places_job, "stalls": process_stalls_job}.get(config.get("mode"), process_video_job)
     try:
         await loop.run_in_executor(
             None,
-            process_places_job if places_mode else process_video_job,
+            runner,
             job_id, video_path, str(job_dir), config, jobs
         )
     except Exception as e:
@@ -249,6 +259,8 @@ async def list_jobs():
             "strong":       sum(1 for v in viewers if v.get("behaviour") == "strong"),
             "entered":      stats.get("entered"),
             "visitor_count": mall_visitor_count(job),
+            "browsers":     stats.get("browsers") if job.get("mode") == "stalls" else None,
+            "stall_people": stats.get("people") if job.get("mode") == "stalls" else None,
             "error":        job.get("error"),
         })
     rows.sort(key=lambda r: r["created_at"], reverse=True)
@@ -532,6 +544,102 @@ async def recompute_places(job_id: str, body: PlacesUpdate):
     return _build_response(job_id, jobs.get(job_id))
 
 
+# ── Open stalls: adjust the areas of a finished job, and areas remembered per video ──
+class StallsUpdate(BaseModel):
+    zones: list
+    browse_sec: Optional[float] = None
+    view: Optional[str] = None
+
+
+@app.post("/api/jobs/{job_id}/recompute-stalls")
+async def recompute_stalls(job_id: str, body: StallsUpdate):
+    """New stall areas (or settings) for a finished open-stall job: the saved tracks are counted again."""
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, detail="Job not found")
+    if job.get("mode") != "stalls":
+        raise HTTPException(400, detail="Only open-stall jobs have stall areas to adjust")
+    if job.get("status") != "done" or job.get("recomputing"):
+        raise HTTPException(409, detail="The job is busy")
+    job_dir = Path(job["job_dir"])
+    if not (job_dir / "tracks.json").is_file():
+        raise HTTPException(409, detail="The tracked people of this job are missing. Upload the video again.")
+    stats = job.get("stats") or {}
+    try:
+        zones = stalls.parse_zones(body.zones)
+        browse = read_setting({"browse_sec": body.browse_sec if body.browse_sec is not None
+                               else stats.get("browse_sec", stalls.BROWSE_SEC[0])}, "browse_sec", *stalls.BROWSE_SEC)
+        view = stalls.parse_view(body.view or stats.get("view"))
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e))
+    settings = json.loads((job_dir / "stall_metrics.json").read_text(encoding="utf-8")).get("settings", {})
+    jobs.update(job_id, {"recomputing": True})
+    loop = asyncio.get_event_loop()
+
+    def run():
+        analyze_stalls_job(job_id, job["video_path"], str(job_dir), zones, load_tracks(str(job_dir)),
+                           browse, view, settings, stats, jobs)
+
+    try:
+        await loop.run_in_executor(None, run)
+    except Exception as e:
+        raise HTTPException(500, detail=f"Could not apply the new areas: {e}")
+    finally:
+        jobs.update(job_id, {"recomputing": False, "phase": "", "progress": 100})
+    jobs.update(job_id, {"config": {**(job.get("config") or {}), "zones": zones, "browse_sec": browse, "view": view}})
+    _save_job(job_id)
+    try:   # the adjusted areas come back when this video is uploaded again
+        _save_stall_marks(marks.fingerprint_file(job["video_path"]), zones, browse, view, job.get("filename") or "")
+    except Exception as e:
+        print(f"[stall marks] could not remember the adjusted areas: {e}")
+    return _build_response(job_id, jobs.get(job_id))
+
+
+STALL_MARKS_DIR = OUTPUT_BASE / "stall_marks"   # apart from the shop marks (video_marks), so neither touches the other
+
+
+class StallMarks(BaseModel):
+    zones: list
+    browse_sec: Optional[float] = None
+    view: Optional[str] = None
+    filename: Optional[str] = None
+
+
+def _save_stall_marks(fp: str, zones: list, browse_sec: Optional[float], view: Optional[str], filename: str) -> dict:
+    if not marks.valid_fingerprint(fp):
+        raise ValueError("The video fingerprint must be 64 hex characters")
+    record = {"fingerprint": fp, "filename": str(filename or "")[:200], "zones": stalls.parse_zones(zones),
+              "settings": {"browse_sec": read_setting({"browse_sec": browse_sec if browse_sec is not None
+                                                       else stalls.BROWSE_SEC[0]}, "browse_sec", *stalls.BROWSE_SEC),
+                           "view": stalls.parse_view(view)},
+              "updated_at": time.time()}
+    STALL_MARKS_DIR.mkdir(parents=True, exist_ok=True)
+    path = STALL_MARKS_DIR / f"{fp}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return record
+
+
+@app.get("/api/stall-marks/{fingerprint}")
+async def get_stall_marks(fingerprint: str):
+    if not marks.valid_fingerprint(fingerprint):
+        raise HTTPException(400, detail="The video fingerprint must be 64 hex characters")
+    path = STALL_MARKS_DIR / f"{fingerprint}.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise HTTPException(404, detail="No stall areas saved for this video")
+
+
+@app.put("/api/stall-marks/{fingerprint}")
+async def put_stall_marks(fingerprint: str, body: StallMarks):
+    try:
+        return _save_stall_marks(fingerprint, body.zones, body.browse_sec, body.view, body.filename or "")
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e))
+
+
 @app.get("/api/status/{job_id}")
 async def get_status(job_id: str):
     """Get current job status (poll endpoint)."""
@@ -622,7 +730,8 @@ async def download_file(job_id: str, file_type: str, request: Request):
         "video":    (job_dir / "annotated.mp4",  "video/mp4"),
         "original": (original, {".webm": "video/webm", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
                                 ".avi": "video/x-msvideo"}.get(original.suffix.lower(), "video/mp4")),
-        "csv":      (job_dir / ("place_events.csv" if job.get("mode") == "places" else "viewers.csv"), "text/csv"),
+        "csv":      (job_dir / {"places": "place_events.csv", "stalls": "stall_events.csv"}.get(job.get("mode"), "viewers.csv"),
+                     "text/csv"),
     }
     item = file_map.get(file_type)
     if not item:
@@ -633,6 +742,17 @@ async def download_file(job_id: str, file_type: str, request: Request):
         raise HTTPException(404, detail=f"{file_type} not found — processing may not have completed yet")
 
     file_size = path.stat().st_size
+
+    # ?download=1: send the whole file as an attachment, so the browser saves it instead of playing it.
+    # The <video> player never passes it and keeps streaming with Range requests below.
+    if request.query_params.get("download") == "1":
+        name = job.get("filename") or f"video{path.suffix}"
+        if file_type == "video":
+            name = f"tracking_{Path(name).stem}.mp4"
+        elif file_type == "csv":
+            name = path.name
+        return FileResponse(str(path), media_type=media_type, filename=name,
+                            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-cache"})
 
     # Range request support — required for browser <video> tag seek/stream
     range_header = request.headers.get("range")
@@ -728,6 +848,10 @@ def _build_response(job_id: str, job: dict) -> dict:
             resp["places_result"] = job.get("places_result")
             resp["events_url"]    = f"{be_url}/api/file/{job_id}/place_events.csv"
             resp["can_adjust"]    = (job_dir / "tracks.json").is_file()   # jobs from before marks could be adjusted have none
+        elif resp["mode"] == "stalls":
+            resp["stalls_result"] = job.get("stalls_result")
+            resp["events_url"]    = f"{be_url}/api/file/{job_id}/stall_events.csv"
+            resp["can_adjust"]    = (job_dir / "tracks.json").is_file()
         else:
             resp["viewers"] = job.get("viewers")
             resp["viewers_url"] = f"{be_url}/api/file/{job_id}/viewers.csv"
@@ -740,7 +864,8 @@ def _build_response(job_id: str, job: dict) -> dict:
 def _build_zip(job_id: str, job_dir: Path, video_name: str):
     """Create a ZIP of all result files."""
     zip_path = job_dir / "results.zip"
-    files_to_include = ["annotated.mp4", "viewers.csv", "place_events.csv", "place_metrics.json", "identity.json"]
+    files_to_include = ["annotated.mp4", "viewers.csv", "place_events.csv", "place_metrics.json", "identity.json",
+                        "stall_events.csv", "stall_metrics.json"]
     cap_dir = job_dir / "captures"
     if cap_dir.is_dir():
         files_to_include += [f"captures/{f.name}" for f in sorted(cap_dir.iterdir()) if f.is_file()]

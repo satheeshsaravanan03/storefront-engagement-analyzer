@@ -11,6 +11,7 @@ import { listJobs, deleteJob, getJobStatus, streamJobUpdates, type JobSummary, t
 import { historyStats, keepLiveSnapshot, rowPeople, rowResult, rowSummary } from '@/lib/historyStats';
 import { EngagementResults } from '@/components/EngagementResults';
 import { LivePlacesBoard, PlaceResults } from '@/components/PlaceResults';
+import { StallResults } from '@/components/StallResults';
 import { AnnotatedVideo, MallResultVideos } from '@/components/AnnotatedVideo';
 import { AppShell } from '@/components/AppShell';
 import { SHOW_FRONT } from '@/components/PlaceMarker';
@@ -103,31 +104,46 @@ function JobDrawer({ job, onClose, onChanged }: { job: JobSummary; onClose: () =
   return (
     <>
       <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-        onClick={onClose} className="fixed inset-0 bg-black/50 z-40 overscroll-contain" />
+        onClick={onClose} className="fixed inset-0 bg-black/60 backdrop-blur-sm z-40 overscroll-contain" />
+      {/* A large card raised over the page. The wrapper lets clicks beside the card reach the backdrop. */}
+      <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-6 pointer-events-none">
       <motion.aside
-        initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }}
-        transition={{ type: 'tween', duration: 0.25 }}
-        className="fixed top-0 right-0 h-full w-full max-w-3xl bg-cv-surface border-l border-cv-border z-50 overflow-y-auto overscroll-contain"
+        initial={{ opacity: 0, scale: 0.96, y: 16 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.96, y: 16 }}
+        transition={{ type: 'tween', duration: 0.2 }}
+        role="dialog" aria-modal="true" aria-label={job.filename}
+        className={clsx(
+          'pointer-events-auto w-full max-w-[1400px] h-full max-h-[94vh] bg-cv-surface border border-cv-border',
+          // the card itself does not scroll: only the part under the header does, so the scrollbar stays inside the
+          // rounded card instead of running down its edge and through its corners
+          'rounded-2xl sm:rounded-3xl shadow-2xl shadow-black/40 overflow-hidden flex flex-col',
+          // every text size inside the card one step larger
+          '[&_.text-xs]:text-[13.5px] [&_.text-sm]:text-[15.5px]',
+        )}
       >
-        <div className="sticky top-0 bg-cv-surface/95 backdrop-blur border-b border-cv-border px-6 py-4 flex items-center gap-3 z-10">
+        <div className="flex-shrink-0 bg-cv-surface border-b border-cv-border px-6 sm:px-8 py-5 flex items-center gap-3 z-10">
           <div className="min-w-0">
-            <p className="font-semibold text-cv-text truncate">{job.filename}</p>
-            <p className="text-cv-sub text-xs font-mono">{job.job_id} · {new Date(job.created_at * 1000).toLocaleString()}</p>
+            <p className="font-semibold text-cv-text text-xl truncate">{job.filename}</p>
+            <p className="text-cv-sub text-sm font-mono">{job.job_id} · {new Date(job.created_at * 1000).toLocaleString()}</p>
           </div>
           <div className="ml-auto flex items-center gap-3">
             {(detail?.status ?? job.status) === 'done' && (
               <a href={`${BACKEND}/api/download/${job.job_id}/zip`}
-                className="flex items-center gap-1.5 bg-cv-accent hover:bg-cv-accentL text-white text-xs font-semibold px-3 py-2 rounded-xl transition-colors">
-                <Download size={13} /> ZIP
+                className="flex items-center gap-1.5 bg-cv-accent hover:bg-cv-accentL text-white text-sm font-semibold px-4 py-2.5 rounded-xl transition-colors">
+                <Download size={15} /> ZIP
               </a>
             )}
-            <button onClick={onClose} className="text-cv-sub hover:text-cv-text transition-colors"><X size={18} /></button>
+            <button onClick={onClose} aria-label="Close"
+              className="text-cv-sub hover:text-cv-text hover:bg-cv-muted rounded-xl p-2 transition-colors"><X size={22} /></button>
           </div>
         </div>
 
-        <div className="p-6 space-y-4">
+        <div className={clsx('flex-1 min-h-0 overflow-y-auto overscroll-contain p-6 sm:p-8 space-y-5',
+          // a slim scrollbar in the card's colours, with room at the bottom corner
+          '[scrollbar-width:thin] [scrollbar-color:#C9CCF7_transparent]',
+          '[&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-track]:my-3',
+          '[&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-[#C9CCF7] hover:[&::-webkit-scrollbar-thumb]:bg-[#8F8AF0]')}>
           {!detail && !error && (
-            <div className="flex items-center gap-2 text-cv-sub text-sm"><Loader2 size={14} className="animate-spin" /> {job.mode === 'places' ? 'Loading results...' : 'Loading viewers...'}</div>
+            <div className="flex items-center gap-2 text-cv-sub text-sm"><Loader2 size={14} className="animate-spin" /> {job.mode === 'places' || job.mode === 'stalls' ? 'Loading results...' : 'Loading viewers...'}</div>
           )}
           {error && <p className="text-cv-red text-sm font-mono">{error}</p>}
           {detail?.status === 'error' && (
@@ -160,7 +176,19 @@ function JobDrawer({ job, onClose, onChanged }: { job: JobSummary; onClose: () =
                 jobId={job.job_id} canAdjust={detail.can_adjust} onChanged={updated => { setDetail(updated); onChanged(); }} />
             </>
           )}
-          {detail?.status === 'done' && detail.mode !== 'places' && (
+          {detail?.status === 'done' && detail.mode === 'stalls' && detail.stalls_result && (
+            <>
+              <div className="glow-border bg-cv-card rounded-2xl p-4 flex items-center gap-6 flex-wrap text-sm text-cv-sub">
+                <span className="text-xs font-mono">SETTINGS USED</span>
+                <span>Browsing after <span className="font-mono text-cv-text">{detail.stats?.browse_sec ?? 2} s</span></span>
+                <span>Camera view <span className="font-mono text-cv-text">{detail.stats?.view === 'side' ? 'side' : 'above'}</span></span>
+              </div>
+              <MallResultVideos result={detail} jobId={job.job_id} filename={job.filename} />
+              <StallResults result={detail.stalls_result} eventsUrl={detail.events_url}
+                jobId={job.job_id} canAdjust={detail.can_adjust} onChanged={updated => { setDetail(updated); onChanged(); }} />
+            </>
+          )}
+          {detail?.status === 'done' && detail.mode !== 'places' && detail.mode !== 'stalls' && (
             <>
               <div className="glow-border bg-cv-card rounded-2xl p-4 flex items-center gap-6 flex-wrap text-sm text-cv-sub">
                 <span className="text-xs font-mono">THRESHOLDS USED</span>
@@ -184,6 +212,7 @@ function JobDrawer({ job, onClose, onChanged }: { job: JobSummary; onClose: () =
           )}
         </div>
       </motion.aside>
+      </div>
     </>
   );
 }

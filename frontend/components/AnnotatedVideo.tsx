@@ -7,7 +7,7 @@ import { getDownloadUrl, type AnalysisResult } from '@/lib/api';
 import { PlaceOverlay } from '@/components/PlaceOverlay';
 
 /* The annotated MP4 is served from the backend. A load error shows a way to open the file directly. */
-function VideoPlayerInline({ src }: { src: string }) {
+function VideoPlayerInline({ src, ratio }: { src: string; ratio?: number }) {
   const [error, setError] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -15,7 +15,9 @@ function VideoPlayerInline({ src }: { src: string }) {
   useEffect(() => { setError(false); setLoaded(false); }, [src]);
 
   return (
-    <div className="relative bg-black" style={{ aspectRatio: '16/9' }}>
+    // ratio: the video's own width / height (open stalls; a portrait video would be tiny in a 16:9 box)
+    <div className="relative bg-black"
+      style={ratio ? { aspectRatio: String(ratio), maxHeight: '80vh', width: '100%' } : { aspectRatio: '16/9' }}>
       {!loaded && !error && (
         <div className="absolute inset-0 flex items-center justify-center bg-cv-surface">
           <div className="text-center">
@@ -46,6 +48,12 @@ function VideoPlayerInline({ src }: { src: string }) {
   );
 }
 
+/* "2160x3840" -> width / height, or undefined when it cannot be read */
+const ratioOf = (res?: string) => {
+  const m = /^(\d+)x(\d+)$/.exec(res ?? '');
+  return m && +m[2] > 0 ? +m[1] / +m[2] : undefined;
+};
+
 /* The processed video of a finished job, on the result page and when a job is opened from the Jobs list.
    Mall places jobs get the shops drawn over it by the page; the link changes whenever new marks rewrite the file. */
 export function AnnotatedVideo({ result }: { result: AnalysisResult }) {
@@ -59,15 +67,17 @@ export function AnnotatedVideo({ result }: { result: AnalysisResult }) {
       className="glow-border bg-cv-card rounded-2xl overflow-hidden">
       <div className="px-5 py-3 border-b border-cv-border flex items-center gap-2">
         <Film size={15} className="text-cv-accent" />
-        <span className="font-semibold text-cv-text text-sm">{places ? 'Tracking video' : 'Annotated Output Video'}</span>
+        <span className="font-semibold text-cv-text text-sm">{places || result.mode === 'stalls' ? 'Tracking video' : 'Annotated Output Video'}</span>
         <span className="text-cv-sub text-xs font-mono ml-auto">
-          {places ? 'Shops · Door lines · Tracked people · Events' : 'Boxes · Track IDs · Live attention time'}
+          {places ? 'Shops · Door lines · Tracked people · Events'
+            : result.mode === 'stalls' ? 'Stall areas · Tracked people · Browsing'
+            : 'Boxes · Track IDs · Live attention time'}
         </span>
       </div>
 
       {places
         ? <PlaceOverlay src={src} places={places.places} />
-        : <VideoPlayerInline src={src} />}
+        : <VideoPlayerInline src={src} ratio={result.mode === 'stalls' ? ratioOf(stats?.resolution) : undefined} />}
 
       <div className="px-5 py-3 flex items-center justify-between border-t border-cv-border">
         <span className="text-cv-sub text-xs font-mono">
@@ -128,7 +138,7 @@ export function MallResultVideos({ result, jobId, filename }: {
             {showOriginal ? 'View Tracking Video' : 'View Original Video'}
           </button>
         )}
-        <a href={getDownloadUrl(jobId, 'original')}
+        <a href={`${getDownloadUrl(jobId, 'original')}?download=1`} download={filename || true}
           className="glow-border bg-cv-card hover:border-cv-accent/40 text-cv-text px-4 py-2.5 rounded-xl text-sm font-medium inline-flex items-center gap-2 transition-colors">
           <Download size={14} /> Download Original Video
         </a>

@@ -7,7 +7,9 @@ import {
   Loader2, Sliders, X, Download, Zap, Film,
   ChevronDown, Plus, Eye, Store,
 } from 'lucide-react';
-import { uploadVideo, streamJobUpdates, checkBackendHealth, getVideoMarks, saveVideoMarks, type AnalysisMode, type AnalysisResult, type Place } from '@/lib/api';
+import { uploadVideo, streamJobUpdates, checkBackendHealth, getVideoMarks, saveVideoMarks, getStallMarks, saveStallMarks, type AnalysisMode, type AnalysisResult, type Place, type StallView, type StallZone } from '@/lib/api';
+import { StallMarker, cleanZones, newZone, stallsProblem } from '@/components/StallMarker';
+import { StallResults } from '@/components/StallResults';
 import { videoFingerprint } from '@/lib/videoFingerprint';
 import { SummaryCards, UploadedVideo, ViewersTable } from '@/components/EngagementResults';
 import { MatchedLeads } from '@/components/MatchedLeads';
@@ -201,11 +203,79 @@ function PlaceSettingsPanel({ config, onChange }: {
   );
 }
 
-/* Which kind of analysis: attention at one display, or movement in and out of several shops. */
+// Open stalls: how long standing in a customer area counts as browsing, and where the camera looks from
+type StallSettings = { browse_sec: number; view: StallView };
+const DEFAULT_STALL_SETTINGS: StallSettings = { browse_sec: 2, view: 'above' };
+
+function StallSettingsPanel({ config, onChange }: {
+  config: StallSettings;
+  onChange: (c: StallSettings) => void;
+}) {
+  const views: { id: StallView; title: string; text: string }[] = [
+    { id: 'above', title: 'From above', text: 'The camera looks down on people' },
+    { id: 'side',  title: 'From the side', text: 'The camera sees people standing' },
+  ];
+  return (
+    <div className="glow-border bg-cv-card p-6 space-y-6">
+      <div className="flex items-center gap-2.5">
+        <Sliders size={16} className="text-cv-accent" />
+        <span className="font-semibold text-cv-text text-lg">Analysis settings</span>
+      </div>
+      <SettingSlider label="Standing to count as browsing" unit="s" min={0.5} max={10} step={0.5} value={config.browse_sec}
+        hint="Someone standing in a stall's customer area for this long is counted as browsing. Shorter stops are quick looks."
+        onChange={v => onChange({ ...config, browse_sec: v })} />
+      <div>
+        <p className="text-sm font-medium text-cv-text mb-2.5">Camera view</p>
+        <div className="grid grid-cols-2 gap-2">
+          {views.map(v => (
+            <button key={v.id} onClick={() => onChange({ ...config, view: v.id })} aria-pressed={config.view === v.id}
+              className={clsx('text-left rounded-xl border px-3 py-2 transition-colors',
+                config.view === v.id ? 'bg-cv-accent/[0.06] border-cv-accent' : 'border-cv-border hover:border-cv-accent/40')}>
+              <span className="block text-sm font-semibold text-cv-text">{v.title}</span>
+              <span className="block text-xs text-cv-sub mt-0.5">{v.text}</span>
+            </button>
+          ))}
+        </div>
+        <p className="text-cv-sub text-xs mt-2">From above, a person&rsquo;s position is the middle of their box; from the side, their feet.</p>
+      </div>
+      <p className="text-cv-sub text-xs leading-relaxed">
+        People in a staff or ignore area are never counted. Everyone else is checked against the stall areas you draw.
+      </p>
+    </div>
+  );
+}
+
+function StallSettingsUsed({ browseSec, view }: { browseSec: number; view: StallView }) {
+  return (
+    <div className="glow-border bg-cv-card rounded-2xl p-5 space-y-3">
+      <p className="text-xs font-mono text-cv-sub tracking-wider">SETTINGS USED</p>
+      <div className="flex items-center justify-between text-sm text-cv-sub">Browsing after<span className="font-mono text-cv-text">{browseSec} s</span></div>
+      <div className="flex items-center justify-between text-sm text-cv-sub">Camera view<span className="font-mono text-cv-text">{view === 'side' ? 'side' : 'above'}</span></div>
+      <p className="text-cv-sub text-[11px]">To change the areas, use Adjust areas. To try another browsing time, run the analysis again.</p>
+    </div>
+  );
+}
+
+const STALL_STEPS = [
+  ['01', 'Draw the stalls',     'For each stall, outline the floor where shoppers stand to look. Outline where the sellers sit too.'],
+  ['02', 'Track everyone',      'Every person gets an ID that follows them through the video.'],
+  ['03', 'Who stops, who walks', 'Standing still in a stall area counts as browsing; walking through it is passing by.'],
+  ['04', 'Count per stall',      'Browsers, passers-by, stop rate, browsing time, the most at once, and who browsed more than one stall.'],
+];
+
+const STALL_TIPS = [
+  'Use a fixed camera that sees the floor in front of every stall; a moving camera breaks the areas',
+  'Draw each stall area on the floor where customers stand, not over the counter or the goods',
+  'Outline the sellers’ area so staff are never counted as customers',
+  'Choose “From above” for a camera looking down, “From the side” for one at head height',
+  'Every analysis is saved on the History page',
+];
+
+/* Which kind of analysis: shops with doors (entries and exits) or open stalls (browsing, no door). */
 function ModeSwitch({ mode, onChange }: { mode: AnalysisMode; onChange: (m: AnalysisMode) => void }) {
   const opts: { id: AnalysisMode; icon: typeof Eye; title: string; text: string }[] = [
-    { id: 'stand',  icon: Eye,   title: 'Stand attention', text: 'Who looked at one display, and for how long' },
-    { id: 'places', icon: Store, title: 'Mall places',     text: 'Who went into, left or stopped at each shop' },
+    { id: 'places', icon: Store, title: 'Shops with doors', text: 'Who went into, left or stopped at each shop' },
+    { id: 'stalls', icon: Eye,   title: 'Open stalls',      text: 'Who stopped to browse at each stall, with no door' },
   ];
   return (
     <div className="grid sm:grid-cols-2 gap-3">
@@ -370,7 +440,7 @@ const SHOW_PAUSE = false;   // the Pause / Play button on the live preview is hi
 
 function LivePreview({ result, marks, depth }: { result: AnalysisResult; marks?: Place[]; depth?: number }) {
   const fd = result.frame_data;
-  const places = result.mode === 'places';
+  const places = result.mode === 'places' || result.mode === 'stalls';   // both show the frame whole, in its own shape
   const pct = Math.round(result.progress ?? 0);
   const [paused, setPaused] = useState(false);
   const [heldFrame, setHeldFrame] = useState<string | undefined>();
@@ -590,7 +660,17 @@ function ResultsPanel({ result, jobId, glanceSec, engageSec, strongSec, onChange
         </a>
       </motion.div>
 
-      {result.mode === 'places' && result.places_result ? (
+      {result.mode === 'stalls' && result.stalls_result ? (
+        <>
+          <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15 }}>
+            <MallResultVideos result={result} jobId={jobId} filename={result.filename} />
+          </motion.div>
+          <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.3 }}>
+            <StallResults result={result.stalls_result} eventsUrl={result.events_url}
+              jobId={jobId} canAdjust={result.can_adjust} onChanged={onChanged} />
+          </motion.div>
+        </>
+      ) : result.mode === 'places' && result.places_result ? (
         <>
           <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15 }}>
             <MallResultVideos result={result} jobId={jobId} filename={result.filename} />
@@ -640,6 +720,11 @@ export default function DashboardPage() {
   const [mode, setMode]               = useState<AnalysisMode>('places');
   const [drafts, setDrafts]           = useState<PlaceDraft[]>(() => [newDraft([])]);
   const [placeConfig, setPlaceConfig] = useState<PlaceSettings>(DEFAULT_PLACE_SETTINGS);
+  // Open stalls: the drawn areas and settings, kept apart from the shop marks so switching modes loses neither
+  const [stallZones, setStallZones]   = useState<StallZone[]>(() => [newZone([], 'stall')]);
+  const [stallConfig, setStallConfig] = useState<StallSettings>(DEFAULT_STALL_SETTINGS);
+  const [stallRestored, setStallRestored] = useState(false);
+  const [stallRestoreTick, setStallRestoreTick] = useState(0);
   const stopStream = useRef<(()=>void)|null>(null);
   // Marks remembered for this video: its fingerprint, whether the backend already holds marks for it, and whether
   // they were restored into the editor (which shows the "Marks restored" line)
@@ -673,6 +758,7 @@ export default function DashboardPage() {
   const handleFile = useCallback((f: File) => {
     setFile(f); setResult(null); setState('idle'); setError(null);
     setDrafts([newDraft([])]);   // marks belong to one frame of one video
+    setStallZones([newZone([], 'stall')]); setStallRestored(false);
     setRestored(false); setRestoreNote(null); fingerprint.current = null; marksSaved.current = false;
     const pick = ++picked.current;
     setRestoring(true);   // marking is locked until we know whether this video has saved marks
@@ -690,6 +776,16 @@ export default function DashboardPage() {
         }
         if (picked.current !== pick) return;              // another video was chosen (or this one removed) meanwhile
         fingerprint.current = fp;                         // marks are saved under it when the analysis starts
+        // Stall areas saved for this video (open stalls mode); a failed check just means drawing them again
+        try {
+          const st = await getStallMarks(fp);
+          if (st?.zones?.length && picked.current === pick) {
+            setStallZones(st.zones.map(({ kind, name, area }) => ({ kind, name, area })));
+            setStallConfig(c => ({ ...c, ...st.settings }));
+            setStallRestored(true);
+            setStallRestoreTick(n => n + 1);
+          }
+        } catch { /* draw by hand */ }
         if (!saved || !saved.places?.length) return;
         marksSaved.current = true;
         setDrafts(toDrafts(saved.places));
@@ -709,8 +805,14 @@ export default function DashboardPage() {
       // remember these marks for this video (after any edits); never holds up or fails the analysis
       void saveVideoMarks(fingerprint.current, { places: toPlaces(drafts), settings: placeConfig, filename: file.name }, marksSaved.current);
     }
+    const zones = cleanZones(stallZones);   // an offered staff area left empty is not sent
+    if (mode === 'stalls' && fingerprint.current) {
+      void saveStallMarks(fingerprint.current, { zones, ...stallConfig, filename: file.name });
+    }
     try {
-      const { job_id } = await uploadVideo(file, mode === 'places'
+      const { job_id } = await uploadVideo(file, mode === 'stalls'
+        ? { mode, zones, ...stallConfig }
+        : mode === 'places'
         ? { mode, places: toPlaces(drafts), ...placeConfig }
         : config);
       setJobId(job_id); setState('processing');
@@ -731,13 +833,18 @@ export default function DashboardPage() {
     setFile(null); setJobId(null); setResult(null);
     setState('idle'); setError(null);
     setDrafts([newDraft([])]);
+    setStallZones([newZone([], 'stall')]); setStallRestored(false);
     picked.current++; fingerprint.current = null; marksSaved.current = false;
     setRestored(false); setRestoring(false); setRestoreNote(null);
   };
 
+  const stallsMode = mode === 'stalls';
   const places = mode === 'places';   // the mode switch is hidden once a video is processing, so this is the job's mode too
   const marksReady = draftsReady(drafts);
-  const canStart = !!file && !!backendOnline && state !== 'uploading' && !restoring && (!places || marksReady);
+  const zonesProblem = stallsProblem(stallZones);
+  const zonesReady = zonesProblem === null;
+  const canStart = !!file && !!backendOnline && state !== 'uploading' && !restoring
+    && (stallsMode ? zonesReady : (!places || marksReady));
   const showSettings = state === 'idle' || state === 'uploading' || state === 'error';
   const eyebrow = { idle: 'NEW ANALYSIS', uploading: 'NEW ANALYSIS', processing: 'IN PROGRESS', done: 'RESULTS', error: 'NEW ANALYSIS' }[state];
 
@@ -751,9 +858,19 @@ export default function DashboardPage() {
             <h1 className="font-display text-4xl text-cv-text mb-2">
               {state === 'done' ? 'Analysis complete' :
                state === 'processing' ? 'Processing...' :
-               places ? 'Engagement Analysis' : 'Visitor attention analysis'}
+               places || stallsMode ? 'Engagement Analysis' : 'Visitor attention analysis'}
             </h1>
             <p className="text-cv-sub max-w-2xl">
+              {stallsMode ? (
+                <>
+                  {state === 'idle'       && (file ? 'Draw each stall’s customer area and the sellers’ area on a frame, then analyse the video.'
+                                                   : 'Upload a prerecorded video of open stalls, draw where shoppers stand, and see who stopped to browse at each stall.')}
+                  {state === 'uploading'  && 'Uploading your video to the backend...'}
+                  {state === 'processing' && 'The video is being read frame by frame. The browsing counts appear when it finishes.'}
+                  {state === 'done'       && 'Browsers, passers-by and browsing time for each stall, and the analysed video, are below.'}
+                  {state === 'error'      && 'Something went wrong. See error details below.'}
+                </>
+              ) : (<>
               {state === 'idle'       && (file
                 ? (places ? 'Mark the shops on a frame, adjust the settings if needed, then analyse the video.'
                           : 'Check the preview, adjust the settings if needed, then analyse the video.')
@@ -765,6 +882,7 @@ export default function DashboardPage() {
               {state === 'done'       && (places ? 'View shop activity, shop-to-shop movement, visitor details, and the analysed video below.'
                                                   : 'Viewers, attention times, behaviour, the annotated video and CSV are ready below.')}
               {state === 'error'      && 'Something went wrong. See error details below.'}
+              </>)}
             </p>
           </div>
           {state === 'done' && (
@@ -781,13 +899,15 @@ export default function DashboardPage() {
             {/* Upload / preview */}
             {(state === 'idle' || state === 'uploading' || state === 'error') && (
               <div className="space-y-5">
+                {state !== 'uploading' && <ModeSwitch mode={mode} onChange={setMode} />}
                 {!file && (
                   <>
                     <UploadZone onFile={handleFile} disabled={state === 'uploading'}
-                      note={places ? 'Prerecorded footage from a fixed camera that sees the shop doors'
+                      note={stallsMode ? 'Prerecorded footage from a fixed camera that sees the floor in front of the stalls'
+                                   : places ? 'Prerecorded footage from a fixed camera that sees the shop doors'
                                    : 'Prerecorded footage from a camera placed at the display'} />
-                    <HowItWorks steps={places ? PLACES_STEPS : STAND_STEPS} />
-                    <TipsAccordion tips={places ? PLACES_TIPS : STAND_TIPS} />
+                    <HowItWorks steps={stallsMode ? STALL_STEPS : places ? PLACES_STEPS : STAND_STEPS} />
+                    <TipsAccordion tips={stallsMode ? STALL_TIPS : places ? PLACES_TIPS : STAND_TIPS} />
                   </>
                 )}
 
@@ -818,13 +938,23 @@ export default function DashboardPage() {
                         {restoreNote}
                       </div>
                     )}
-                    {places
+                    {stallsMode && stallRestored && (
+                      <div className="flex items-center gap-2 rounded-xl border border-cv-accent/30 bg-cv-accent/[0.06] px-4 py-2.5 text-sm text-cv-text">
+                        <CheckCircle2 size={16} className="text-cv-accent flex-shrink-0" />
+                        Stall areas restored. Edit, or click Analyse.
+                      </div>
+                    )}
+                    {stallsMode
+                      ? <StallMarker key={`stalls-${file.name}-${file.size}-${file.lastModified}`} source={file} zones={stallZones}
+                          onChange={setStallZones} resetKey={stallRestoreTick} busy={restoring ? 'Restoring saved areas...' : null} />
+                      : places
                       ? <PlaceMarker key={`${file.name}-${file.size}-${file.lastModified}`} source={file} drafts={drafts} onChange={setDrafts}
                           depth={placeConfig.front_depth} resetKey={restoreTick} busy={restoring ? 'Restoring saved marks...' : null} />
                       : <VideoPreview file={file} hint="Preview. Best results: camera at the display, facing the people who approach." />}
                     <StartButton onStart={handleStart} canStart={canStart}
                       starting={state === 'uploading'} backendOnline={backendOnline}
-                      note={places && !marksReady ? 'Mark a door line and the inside for every shop, with a different name each, to continue.' : undefined} />
+                      note={stallsMode && zonesProblem ? zonesProblem
+                        : places && !marksReady ? 'Mark a door line and the inside for every shop, with a different name each, to continue.' : undefined} />
                   </>
                 )}
               </div>
@@ -838,6 +968,9 @@ export default function DashboardPage() {
                     depth={places ? placeConfig.front_depth : undefined} />
                   {places && result?.live_places && (
                     <LivePlacesBoard live={result.live_places} />
+                  )}
+                  {stallsMode && (
+                    <p className="text-cv-sub text-sm font-mono">The stall areas are drawn on the live picture. Browsing counts appear when the analysis finishes.</p>
                   )}
                   {places && !result?.live_places && (
                     <p className="text-cv-sub text-sm font-mono">Shop events appear here once a visit is confirmed.</p>
@@ -873,17 +1006,24 @@ export default function DashboardPage() {
 
           {/* Right column: settings before analysis, thresholds + analytics after */}
           <div className={clsx('space-y-4 min-w-0', state === 'done' && 'xl:sticky xl:top-6 xl:self-start xl:max-h-[calc(100vh-3rem)] xl:overflow-y-auto xl:p-1 xl:-m-1')}>
-            {showSettings && (places
+            {showSettings && (stallsMode
+              ? <StallSettingsPanel config={stallConfig} onChange={setStallConfig} />
+              : places
               ? <PlaceSettingsPanel config={placeConfig} onChange={(k, v) => setPlaceConfig(p => ({ ...p, [k]: v }))} />
               : <SettingsPanel config={config} onChange={setSetting} onPreset={setConfig} />
             )}
 
-            {state === 'processing' && (places
+            {(state === 'processing' || state === 'done') && stallsMode && (
+              <StallSettingsUsed browseSec={result?.stats?.browse_sec ?? stallConfig.browse_sec}
+                view={result?.stats?.view ?? stallConfig.view} />
+            )}
+
+            {state === 'processing' && !stallsMode && (places
               ? <PlaceSettingsUsed staySec={placeConfig.stay_sec} stopSec={placeConfig.stop_sec} />
               : <ThresholdValues glanceSec={config.glance_sec} engageSec={config.engage_sec} strongSec={config.strong_sec} />
             )}
 
-            {state === 'done' && result && (places ? (
+            {state === 'done' && result && !stallsMode && (places ? (
               <PlaceSettingsUsed staySec={result.stats?.stay_sec ?? placeConfig.stay_sec}
                 stopSec={result.stats?.stop_sec ?? placeConfig.stop_sec} />
             ) : (

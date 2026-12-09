@@ -22,7 +22,60 @@ export interface Viewer {
 
 /* ── Mall places: shops marked on the floor of one frame ──── */
 // 'stand' = attention at one display, 'places' = movement in and out of several shops
-export type AnalysisMode = 'stand' | 'places';
+export type AnalysisMode = 'stand' | 'places' | 'stalls';
+
+/* ── Open stalls (no door): customer areas, staff areas, ignore areas ── */
+export type StallZoneKind = 'stall' | 'staff' | 'ignore';
+export interface StallZone {
+  id?: string;               // set by the backend: S1.. stalls, T1.. staff, I1.. ignore
+  kind: StallZoneKind;
+  name: string;
+  area: Point[];
+}
+export type StallView = 'above' | 'side';
+export type StallEventKind = 'browse' | 'glance' | 'pass';
+export interface StallEvent {
+  person_id: number;
+  label: string;             // V001...
+  event: StallEventKind;
+  stall: string;
+  time_s: number;
+  start_s: number;
+  end_s: number;
+  duration_s: number;        // time in the stall's customer area
+  still_s: number;           // of which standing
+  at_start: boolean;         // already there when the video started: the time is a minimum
+  at_end: boolean;           // still there when the video ended: the time is a minimum
+}
+export interface StallRow {
+  name: string;
+  browsed: number;
+  glanced: number;
+  passed: number;
+  stop_rate: number | null;
+  avg_browse_s: number | null;
+  longest_browse_s: number | null;
+  longest_label: string | null;
+  most_at_once: number;
+  most_at_once_s: number | null;
+  still_there_at_end: number;
+  there_at_start: number;
+  browser_ids: number[];
+}
+export interface StallsResult {
+  zones: StallZone[];
+  events: StallEvent[];
+  metrics: {
+    stalls: StallRow[];
+    summary: {
+      people: number; browsers: number; staff: number; ignored: number; fixtures: number;
+      busiest_stall: string | null;
+      multi_stall: { label: string; stalls: string[] }[];
+      busiest_moment_people: number; busiest_moment_s: number | null;
+      browse_sec: number;
+    };
+  };
+}
 
 export type Point = [number, number];   // x, y as a fraction of the frame (0 to 1)
 
@@ -151,11 +204,15 @@ export interface AnalysisResult {
     stop_sec?: number;       // places mode: seconds standing in front that count as stopped
     memory_sec?: number;     // places mode: how long a lost person is waited for before a new id is final
     estimated_feet?: number; // places mode: share of positions whose feet were worked out from the head
+    browsers?: number;       // stalls mode: people who browsed at least one stall
+    browse_sec?: number;     // stalls mode: seconds standing in a customer area that count as browsing
+    view?: StallView;        // stalls mode: camera seen from above or from the side
   };
   viewers?: Viewer[];
   viewers_url?: string;       // CSV download URL
   engaged_json_url?: string;  // engaged.json (engaged + strong viewers with snapshot paths)
   places_result?: PlacesResult;
+  stalls_result?: StallsResult;   // open stalls mode
   live_places?: PlacesResult; // confirmed shop events so far; replaced as a whole on each update
   events_url?: string;        // place_events.csv
   can_adjust?: boolean;       // places mode: false for a job saved before the marks could be adjusted
@@ -193,10 +250,24 @@ export async function uploadVideo(
     stay_sec?: number;     // mall places: seconds inside that count as entered
     stop_sec?: number;     // mall places: seconds standing in front that count as stopped
     front_depth?: number;  // mall places: depth of the attention strip outside each door, in door lengths
+    zones?: StallZone[];   // open stalls: the drawn areas
+    view?: StallView;      // open stalls: camera from above or from the side
+    browse_sec?: number;   // open stalls: standing this long counts as browsing
   }
 ): Promise<{ job_id: string }> {
   const form = new FormData();
   form.append('video', file);
+  if (config.mode === 'stalls') {   // open stalls: their own areas and settings
+    form.append('config', JSON.stringify({
+      mode: 'stalls', zones: config.zones, view: config.view ?? 'above', browse_sec: config.browse_sec ?? 2,
+    }));
+    const res = await fetch(`${BACKEND}/api/analyze`, { method: 'POST', body: form });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Upload failed' }));
+      throw new Error(err.detail || 'Upload failed');
+    }
+    return res.json();
+  }
   // Mall places uses the backend's own detection settings (people are small in a mall camera)
   form.append('config', JSON.stringify(config.mode === 'places' ? {
     mode:     'places',
@@ -268,6 +339,53 @@ export async function saveVideoMarks(
   } catch {
     /* the analysis goes on without remembering the marks */
   }
+}
+
+/* ── Open stalls: areas remembered per video, and adjusting a finished job ── */
+export interface StallMarksRecord {
+  fingerprint: string;
+  filename: string;
+  zones: StallZone[];
+  settings: { browse_sec?: number; view?: StallView };
+}
+
+export async function getStallMarks(fingerprint: string, timeoutMs = 8000): Promise<StallMarksRecord | null> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${BACKEND}/api/stall-marks/${fingerprint}`, { signal: ctl.signal });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Saved areas could not be read (${res.status})`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function saveStallMarks(
+  fingerprint: string,
+  body: { zones: StallZone[]; browse_sec?: number; view?: StallView; filename?: string },
+): Promise<void> {
+  try {
+    await fetch(`${BACKEND}/api/stall-marks/${fingerprint}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+  } catch {
+    /* the analysis goes on without remembering the areas */
+  }
+}
+
+export async function recomputeStalls(
+  jobId: string, zones: StallZone[], settings: { browse_sec?: number; view?: StallView } = {},
+): Promise<AnalysisResult> {
+  const res = await fetch(`${BACKEND}/api/jobs/${jobId}/recompute-stalls`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zones, ...settings }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Could not apply the new areas' }));
+    throw new Error(err.detail || 'Could not apply the new areas');
+  }
+  return res.json();
 }
 
 /* ── Adjust the marks of a finished mall places job ───────── */
@@ -362,6 +480,8 @@ export interface JobSummary {
   mode?: AnalysisMode;
   entered?: number | null;   // places mode: people who went into at least one shop
   visitor_count?: number | null; // places mode: unique visitor identities, not shop entries
+  browsers?: number | null;      // stalls mode: people who browsed at least one stall
+  stall_people?: number | null;  // stalls mode: shoppers seen (staff left out)
   created_at: number;        // unix seconds
   status: AnalysisResult['status'];
   progress: number;
